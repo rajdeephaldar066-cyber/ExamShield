@@ -285,6 +285,21 @@ export default function TeacherStudioPage() {
       </header>
 
       <main className="mx-auto max-w-5xl space-y-6 px-4 py-8 sm:px-6">
+        <section
+          role="note"
+          aria-label="Private demonstration notice"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+        >
+          <p className="font-semibold">Private demonstration — not for public use</p>
+          <p className="mt-1">
+            This deployment is intended only for authorised, supervised testing.
+            It is not a public service and is not configured or supported for
+            general public use. Visitors should not expect it to work as a
+            public exam platform. Do not upload confidential or sensitive
+            student information.
+          </p>
+        </section>
+
         {errorMsg && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
             {errorMsg}
