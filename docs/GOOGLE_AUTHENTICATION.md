@@ -7,10 +7,10 @@ This document describes the first implemented identity slice for the ExamShield 
 ExamShield uses Google's server-side OpenID Connect authorization-code flow. The control plane, not browser JavaScript, exchanges the authorization code and verifies the ID token.
 
 1. The browser navigates to `GET /api/auth/google/start`. An optional `return_to` must be a same-origin path.
-2. The control plane creates cryptographically random state, nonce and browser-binding values. Only SHA-256 hashes of these values are stored in the metadata D1 database.
+2. The control plane creates cryptographically random state, nonce, browser-binding and PKCE verifier values. Only SHA-256 hashes are stored in the metadata D1 database. The authorization request uses the S256 PKCE challenge method.
 3. A short-lived, HttpOnly, Secure, SameSite=Lax browser-binding cookie binds the callback to the browser that initiated login.
 4. The user authorizes ExamShield at Google's authorization endpoint.
-5. Google redirects to `GET /api/auth/google/callback`. The control plane atomically consumes the one-time state record and checks the browser-binding cookie before exchanging the code.
+5. Google redirects to `GET /api/auth/google/callback`. The control plane atomically consumes the one-time state record and checks the browser-binding cookie before exchanging the code with the PKCE verifier.
 6. The control plane verifies the ID-token RS256 signature using Google's published JWKS, then validates issuer, audience/authorized party, expiry, issued-at time, not-before time when present, nonce and verified email.
 7. The stable Google `sub` identifies the user. Email is mutable profile information, not the identity key.
 8. The control plane creates a cryptographically random opaque ExamShield session. Only its SHA-256 hash is stored in `app_sessions`; the raw value is issued in an HttpOnly, Secure, SameSite=Lax cookie.
@@ -46,7 +46,7 @@ No production credentials are included in this repository. No live Google login 
 ## Session and state lifecycle
 
 - OIDC state and browser binding expire after 10 minutes and are consumed once.
-- The browser-binding cookie is HttpOnly, Secure, SameSite=Lax and scoped to the host.
+- The browser-binding cookie is HttpOnly, Secure, SameSite=Lax and scoped to the host. It carries the short-lived PKCE verifier; only its hash is stored in D1.
 - Sessions expire after 7 days. The server checks expiry on every authenticated request.
 - Session identifiers are 256-bit random values; only SHA-256 hashes are stored.
 - Logout deletes the server-side session, so a copied old cookie no longer authenticates.
