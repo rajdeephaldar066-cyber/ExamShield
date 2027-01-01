@@ -459,6 +459,37 @@ describe("ExamShield BYOC control plane", () => {
     expect(await response.json()).toMatchObject({ error: "Workspace type must be personal or institution." });
   });
 
+
+  it("requires an authenticated institution administrator to manage invitations", async () => {
+    const env = makeEnv();
+    const create = await app.fetch(new Request("https://control.example/api/tenants/12345678-1234-1234-1234-123456789abc/invitations", {
+      method: "POST",
+      headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }), env);
+    expect(create.status).toBe(401);
+    const list = await app.fetch(new Request("https://control.example/api/tenants/12345678-1234-1234-1234-123456789abc/invitations"), env);
+    expect(list.status).toBe(401);
+  });
+
+  it("rejects malformed invitation codes before attempting redemption", async () => {
+    const env = makeEnv();
+    const db = env.DB as ReturnType<typeof makeDatabase>;
+    const sessionToken = "invite-redemption-session";
+    db.sessions.set(await digest(sessionToken), { user_id: "teacher-user", expires_at: Math.floor(Date.now() / 1000) + 3600 });
+    const response = await app.fetch(new Request("https://control.example/api/invitations/redeem", {
+      method: "POST",
+      headers: {
+        Origin: "https://examshield.example",
+        Cookie: "__Host-examshield_session=" + sessionToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ code: "not-a-real-code" }),
+    }), env);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "Invalid or expired invitation code." });
+  });
+
   it("starts Cloudflare OAuth only for an authenticated workspace owner and encrypts the PKCE verifier", async () => {
     const key = base64Url(new Uint8Array(32).fill(7));
     const env = makeEnv({
