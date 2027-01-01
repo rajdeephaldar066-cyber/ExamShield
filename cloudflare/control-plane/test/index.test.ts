@@ -1,30 +1,131 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 
 type WorkerLike = {
   fetch(request: Request, env: Record<string, unknown>): Promise<Response>;
 };
-
 const app = worker as unknown as WorkerLike;
+
+type StateRow = {
+  nonce_hash: string;
+  return_path: string;
+  browser_binding_hash: string;
+  expires_at: number;
+};
+type UserRow = {
+  user_id: string;
+  email: string;
+  display_name: string;
+  avatar_url: string | null;
+};
+type SessionRow = { user_id: string; expires_at: number };
+
+function makeDatabase() {
+  const states = new Map<string, StateRow>();
+  const users = new Map<string, UserRow>();
+  const sessions = new Map<string, SessionRow>();
+
+  const DB = {
+    prepare(sql: string) {
+      let values: unknown[] = [];
+      const statement = {
+        bind(...args: unknown[]) {
+          values = args;
+          return statement;
+        },
+        async first<T>() {
+          if (sql.includes("SELECT 1 AS ok")) return { ok: 1 } as T;
+          if (sql.includes("DELETE FROM google_oauth_states") && sql.includes("RETURNING")) {
+            const [stateHash, bindingHash, now] = values as [string, string, number];
+            const row = states.get(stateHash);
+            if (!row || row.browser_binding_hash !== bindingHash || row.expires_at <= now) return null;
+            states.delete(stateHash);
+            return { nonce_hash: row.nonce_hash, return_path: row.return_path } as T;
+          }
+          if (sql.includes("INSERT INTO users")) {
+            const [userId, sub, email, displayName, avatarUrl] = values as [string, string, string, string, string | null];
+            const existing = users.get(sub);
+            const row = {
+              user_id: existing?.user_id || userId,
+              email,
+              display_name: displayName,
+              avatar_url: avatarUrl,
+            };
+            users.set(sub, row);
+            return { user_id: row.user_id } as T;
+          }
+          if (sql.includes("FROM app_sessions s JOIN users")) {
+            const [sessionHash, now] = values as [string, number];
+            const session = sessions.get(sessionHash);
+            if (!session || session.expires_at <= now) return null;
+            const user = [...users.values()].find((candidate) => candidate.user_id === session.user_id);
+            if (!user) return null;
+            return { ...user, expires_at: session.expires_at } as T;
+          }
+          return null;
+        },
+        async run() {
+          if (sql.includes("INSERT INTO google_oauth_states")) {
+            const [stateHash, bindingHash, nonceHash, returnPath, expiresAt] = values as [string, string, string, string, number];
+            states.set(stateHash, {
+              nonce_hash: nonceHash,
+              browser_binding_hash: bindingHash,
+              return_path: returnPath,
+              expires_at: expiresAt,
+            });
+          } else if (sql.includes("DELETE FROM google_oauth_states WHERE expires_at")) {
+            const [now] = values as [number];
+            for (const [key, state] of states) if (state.expires_at <= now) states.delete(key);
+          } else if (sql.includes("INSERT INTO app_sessions")) {
+            const [hash, userId, , expiresAt] = values as [string, string, number, number, number];
+            sessions.set(hash, { user_id: userId, expires_at: expiresAt });
+          } else if (sql.includes("DELETE FROM app_sessions")) {
+            sessions.delete(values[0] as string);
+          }
+          return { success: true };
+        },
+      };
+      return statement;
+    },
+    states,
+    users,
+    sessions,
+  };
+  return DB;
+}
 
 function makeEnv(overrides: Record<string, unknown> = {}) {
   return {
     APP_ORIGIN: "https://examshield.example",
-    DB: {
-      prepare: vi.fn(() => ({
-        first: vi.fn(async () => ({ ok: 1 })),
-      })),
-    },
+    GOOGLE_CLIENT_ID: "test-client-id.apps.googleusercontent.com",
+    GOOGLE_CLIENT_SECRET: "test-client-secret",
+    GOOGLE_REDIRECT_URI: "https://examshield.example/api/auth/google/callback",
+    DB: makeDatabase(),
     ...overrides,
   };
 }
 
+function base64Url(value: Uint8Array): string {
+  let binary = "";
+  for (const byte of value) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function encodeJson(value: unknown): string {
+  return base64Url(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+async function digest(value: string): Promise<string> {
+  const result = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(result)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
 describe("ExamShield BYOC control plane", () => {
   it("reports health only when the metadata database responds", async () => {
-    const response = await app.fetch(
-      new Request("https://control.example/api/health"),
-      makeEnv(),
-    );
+    const env = makeEnv();
+    const response = await app.fetch(new Request("https://control.example/api/health"), env);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       status: "ok",
@@ -36,23 +137,21 @@ describe("ExamShield BYOC control plane", () => {
 
   it("does not expose a healthy status when the database is unavailable", async () => {
     const env = makeEnv({
-      DB: { prepare: vi.fn(() => ({ first: vi.fn(async () => { throw new Error("offline"); }) })) },
+      DB: { prepare: () => ({ first: async () => { throw new Error("offline"); } }) },
     });
-    const response = await app.fetch(
-      new Request("https://control.example/api/health"),
-      env,
-    );
+    const response = await app.fetch(new Request("https://control.example/api/health"), env);
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ status: "degraded", database: "unavailable" });
   });
 
   it("allows preflight only from the configured application origin", async () => {
+    const env = makeEnv();
     const allowed = await app.fetch(
       new Request("https://control.example/api/anything", {
         method: "OPTIONS",
         headers: { Origin: "https://examshield.example" },
       }),
-      makeEnv(),
+      env,
     );
     expect(allowed.status).toBe(204);
     expect(allowed.headers.get("access-control-allow-origin")).toBe("https://examshield.example");
@@ -62,16 +161,185 @@ describe("ExamShield BYOC control plane", () => {
         method: "OPTIONS",
         headers: { Origin: "https://attacker.example" },
       }),
-      makeEnv(),
+      env,
     );
     expect(denied.status).toBe(403);
   });
 
-  it("does not serve unimplemented routes as successful responses", async () => {
+  it("starts a browser-bound Google authorization-code flow", async () => {
+    const env = makeEnv();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      issuer: "https://accounts.google.com",
+      authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      token_endpoint: "https://oauth2.googleapis.com/token",
+      jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+    }), { headers: { "content-type": "application/json" } })));
+
     const response = await app.fetch(
-      new Request("https://control.example/api/auth/me"),
-      makeEnv(),
+      new Request("https://control.example/api/auth/google/start?return_to=%2Fteacher%2Fdashboard", {
+        headers: { Origin: "https://examshield.example" },
+      }),
+      env,
     );
+    expect(response.status).toBe(302);
+    const authorization = new URL(response.headers.get("location")!);
+    expect(authorization.origin).toBe("https://accounts.google.com");
+    expect(authorization.searchParams.get("response_type")).toBe("code");
+    expect(authorization.searchParams.get("scope")).toBe("openid email profile");
+    expect(authorization.searchParams.get("nonce")).toBeTruthy();
+    expect(authorization.searchParams.get("state")).toBeTruthy();
+    expect(authorization.searchParams.get("redirect_uri")).toBe(env.GOOGLE_REDIRECT_URI);
+    expect(response.headers.get("set-cookie")).toContain("HttpOnly");
+    expect(response.headers.get("set-cookie")).toContain("Secure");
+    expect(response.headers.get("set-cookie")).toContain("SameSite=Lax");
+  });
+
+  it("rejects a callback without the browser binding and consumes no identity", async () => {
+    const env = makeEnv();
+    const response = await app.fetch(
+      new Request("https://control.example/api/auth/google/callback?code=attacker-code&state=attacker-state"),
+      env,
+    );
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toContain("/login?error=google_auth_failed");
+    expect((env.DB as ReturnType<typeof makeDatabase>).users.size).toBe(0);
+  });
+
+  it("verifies Google's signature and claims, creates a hashed session, and supports logout", async () => {
+    const env = makeEnv();
+    const pair = await crypto.subtle.generateKey(
+      { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    const jwk = { ...publicJwk, kid: "test-key", alg: "RS256", use: "sig" };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input);
+      if (target === "https://accounts.google.com/.well-known/openid-configuration") {
+        return new Response(JSON.stringify({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+        }), { headers: { "content-type": "application/json" } });
+      }
+      if (target === "https://oauth2.googleapis.com/token") {
+        const form = new URLSearchParams(String(init?.body || ""));
+        expect(form.get("client_secret")).toBe(env.GOOGLE_CLIENT_SECRET);
+        return new Response(JSON.stringify({ id_token: signedToken }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target === "https://www.googleapis.com/oauth2/v3/certs") {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error("Unexpected fetch target");
+    });
+    let signedToken = "";
+    vi.stubGlobal("fetch", fetchMock);
+
+    const start = await app.fetch(
+      new Request("https://control.example/api/auth/google/start?return_to=%2Fteacher%2Fdashboard", {
+        headers: { Origin: "https://examshield.example" },
+      }),
+      env,
+    );
+    const authorization = new URL(start.headers.get("location")!);
+    const state = authorization.searchParams.get("state")!;
+    const nonce = authorization.searchParams.get("nonce")!;
+    const stateCookie = start.headers.get("set-cookie")!.split(";")[0];
+    const browserBinding = stateCookie.slice(stateCookie.indexOf("=") + 1);
+
+    const header = encodeJson({ alg: "RS256", kid: "test-key", typ: "JWT" });
+    const payload = encodeJson({
+      iss: "https://accounts.google.com",
+      aud: env.GOOGLE_CLIENT_ID,
+      sub: "google-subject-123",
+      exp: Math.floor(Date.now() / 1000) + 300,
+      iat: Math.floor(Date.now() / 1000),
+      nonce,
+      email: "teacher@example.com",
+      email_verified: true,
+      name: "Example Teacher",
+      picture: "https://example.com/avatar.png",
+    });
+    const signingInput = `${header}.${payload}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      new TextEncoder().encode(signingInput),
+    );
+    signedToken = `${signingInput}.${base64Url(new Uint8Array(signature))}`;
+
+    const callback = await app.fetch(
+      new Request(`https://control.example/api/auth/google/callback?code=one-time-code&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: `__Host-examshield_oidc=${browserBinding}` },
+      }),
+      env,
+    );
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).toBe("https://examshield.example/teacher/dashboard");
+
+    const setCookies = callback.headers.get("set-cookie") || "";
+    const sessionMatch = setCookies.match(/__Host-examshield_session=([^;,]+)/);
+    expect(sessionMatch).toBeTruthy();
+    const sessionToken = sessionMatch![1];
+    expect((env.DB as ReturnType<typeof makeDatabase>).users.size).toBe(1);
+    expect((env.DB as ReturnType<typeof makeDatabase>).sessions.size).toBe(1);
+    expect([...((env.DB as ReturnType<typeof makeDatabase>).sessions.keys())][0]).toBe(await digest(sessionToken));
+
+    const me = await app.fetch(
+      new Request("https://control.example/api/auth/me", {
+        headers: { Cookie: `__Host-examshield_session=${sessionToken}` },
+      }),
+      env,
+    );
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({
+      authenticated: true,
+      user: { email: "teacher@example.com", displayName: "Example Teacher" },
+    });
+
+    const loggedOut = await app.fetch(
+      new Request("https://control.example/api/auth/logout", {
+        method: "POST",
+        headers: {
+          Origin: "https://examshield.example",
+          Cookie: `__Host-examshield_session=${sessionToken}`,
+        },
+      }),
+      env,
+    );
+    expect(loggedOut.status).toBe(200);
+    expect((env.DB as ReturnType<typeof makeDatabase>).sessions.size).toBe(0);
+
+    const afterLogout = await app.fetch(
+      new Request("https://control.example/api/auth/me", {
+        headers: { Cookie: `__Host-examshield_session=${sessionToken}` },
+      }),
+      env,
+    );
+    expect(afterLogout.status).toBe(401);
+  });
+
+  it("rejects logout requests from an untrusted origin", async () => {
+    const env = makeEnv();
+    const response = await app.fetch(
+      new Request("https://control.example/api/auth/logout", {
+        method: "POST",
+        headers: { Origin: "https://attacker.example" },
+      }),
+      env,
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it("does not serve unimplemented routes as successful responses", async () => {
+    const env = makeEnv();
+    const response = await app.fetch(new Request("https://control.example/api/unknown"), env);
     expect(response.status).toBe(404);
   });
 });
