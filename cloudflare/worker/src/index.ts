@@ -206,8 +206,13 @@ async function finishGoogleLogin(request: Request, env: Env): Promise<Response> 
 
   const destination = new URL(safeReturnPath(oauthState.return_path), env.APP_ORIGIN);
   destination.searchParams.set("welcome", "1");
-  return Response.redirect(destination.toString(), 302, {
-    headers: { "set-cookie": sessionCookie(session, sessionTtl(env)) },
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: destination.toString(),
+      "set-cookie": sessionCookie(session, sessionTtl(env)),
+      "cache-control": "no-store",
+    },
   });
 }
 
