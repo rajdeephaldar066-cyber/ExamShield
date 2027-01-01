@@ -41,7 +41,7 @@ The Cloudflare OAuth flow is disabled unless all required values are valid. No p
 - `GET /api/cloudflare/accounts/pending?tenant_id=...` — returns only the account IDs/names from the short-lived account-selection handoff to an authorized workspace administrator.
 - `POST /api/cloudflare/accounts/select` — validates the selected account against that handoff, stores encrypted access/refresh tokens in the metadata database, records the granted scopes and account ID, and writes an audit event.
 
-The OAuth callback does not create a Worker or D1 database. Provisioning is a later phase. A workspace must already exist and have an active owner/admin membership; workspace creation and its UI are not yet implemented.
+The OAuth callback does not create a Worker or D1 database. Provisioning is a later phase. A workspace must already exist and have an active owner/admin membership. The control plane now exposes initial `GET/POST /api/tenants` APIs for workspace discovery/creation; the frontend workspace and account-selection UI is not yet implemented.
 
 ## Security properties and current limits
 
