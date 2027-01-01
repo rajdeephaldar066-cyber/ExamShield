@@ -232,8 +232,9 @@ function StudentExamContent() {
   );
 
   useEffect(() => {
-    if (stage !== "active" || !examId || !attemptId || !apiBaseUrl) return;
+    if (stage !== "active" || !examId || !attemptId || !apiBaseUrl || expiresAt === null) return;
 
+    const currentExpiry = expiresAt;
     const persist = () => {
       try {
         window.localStorage.setItem(
@@ -241,7 +242,7 @@ function StudentExamContent() {
           JSON.stringify({
             studentName,
             answers,
-            expiresAt,
+            expiresAt: currentExpiry,
             violations,
             attemptId,
           } satisfies SavedProgress)
