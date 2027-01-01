@@ -143,7 +143,7 @@ function redirect(location: string, cookies: string[] = []): Response {
 function base64Url(value: Uint8Array): string {
   let binary = "";
   for (const byte of value) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+  return btoa(binary).split("+").join("-").split("/").join("_").split("=")[0];
 }
 
 function base64UrlToBytes(value: string): ArrayBuffer {
