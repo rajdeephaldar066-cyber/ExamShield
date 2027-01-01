@@ -1,0 +1,16 @@
+name = "examshield-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-31"
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "examshield-db"
+database_id = "REPLACE_AFTER_CLOUDFLARE_SETUP"
+migrations_dir = "../migrations"
+
+[vars]
+APP_ORIGIN = "https://examshield.pages.dev"
+GOOGLE_CLIENT_ID = "SET_DURING_DEPLOYMENT"
