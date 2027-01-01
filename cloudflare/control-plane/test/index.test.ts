@@ -10,6 +10,7 @@ type StateRow = {
   nonce_hash: string;
   return_path: string;
   browser_binding_hash: string;
+  code_verifier_hash: string;
   expires_at: number;
 };
 type UserRow = {
@@ -36,9 +37,9 @@ function makeDatabase() {
         async first<T>() {
           if (sql.includes("SELECT 1 AS ok")) return { ok: 1 } as T;
           if (sql.includes("DELETE FROM google_oauth_states") && sql.includes("RETURNING")) {
-            const [stateHash, bindingHash, now] = values as [string, string, number];
+            const [stateHash, bindingHash, verifierHash, now] = values as [string, string, string, number];
             const row = states.get(stateHash);
-            if (!row || row.browser_binding_hash !== bindingHash || row.expires_at <= now) return null;
+            if (!row || row.browser_binding_hash !== bindingHash || row.code_verifier_hash !== verifierHash || row.expires_at <= now) return null;
             states.delete(stateHash);
             return { nonce_hash: row.nonce_hash, return_path: row.return_path } as T;
           }
@@ -66,10 +67,11 @@ function makeDatabase() {
         },
         async run() {
           if (sql.includes("INSERT INTO google_oauth_states")) {
-            const [stateHash, bindingHash, nonceHash, returnPath, expiresAt] = values as [string, string, string, string, number];
+            const [stateHash, bindingHash, nonceHash, returnPath, expiresAt, , verifierHash] = values as [string, string, string, string, number, number, string];
             states.set(stateHash, {
               nonce_hash: nonceHash,
               browser_binding_hash: bindingHash,
+              code_verifier_hash: verifierHash,
               return_path: returnPath,
               expires_at: expiresAt,
             });
@@ -187,6 +189,8 @@ describe("ExamShield BYOC control plane", () => {
     expect(authorization.searchParams.get("response_type")).toBe("code");
     expect(authorization.searchParams.get("scope")).toBe("openid email profile");
     expect(authorization.searchParams.get("nonce")).toBeTruthy();
+    expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authorization.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(authorization.searchParams.get("state")).toBeTruthy();
     expect(authorization.searchParams.get("redirect_uri")).toBe(env.GOOGLE_REDIRECT_URI);
     expect(response.headers.get("set-cookie")).toContain("HttpOnly");
@@ -227,6 +231,7 @@ describe("ExamShield BYOC control plane", () => {
       if (target === "https://oauth2.googleapis.com/token") {
         const form = new URLSearchParams(String(init?.body || ""));
         expect(form.get("client_secret")).toBe(env.GOOGLE_CLIENT_SECRET);
+        expect(form.get("code_verifier")).toMatch(/^[A-Za-z0-9_-]{43}$/);
         return new Response(JSON.stringify({ id_token: signedToken }), {
           headers: { "content-type": "application/json" },
         });
@@ -251,7 +256,10 @@ describe("ExamShield BYOC control plane", () => {
     const state = authorization.searchParams.get("state")!;
     const nonce = authorization.searchParams.get("nonce")!;
     const stateCookie = start.headers.get("set-cookie")!.split(";")[0];
-    const browserBinding = stateCookie.slice(stateCookie.indexOf("=") + 1);
+    const bindingCookie = stateCookie.slice(stateCookie.indexOf("=") + 1);
+    const [browserBinding, codeVerifier] = bindingCookie.split(".");
+    const challengeDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+    expect(authorization.searchParams.get("code_challenge")).toBe(base64Url(new Uint8Array(challengeDigest)));
 
     const header = encodeJson({ alg: "RS256", kid: "test-key", typ: "JWT" });
     const payload = encodeJson({
@@ -276,7 +284,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const callback = await app.fetch(
       new Request(`https://control.example/api/auth/google/callback?code=one-time-code&state=${encodeURIComponent(state)}`, {
-        headers: { Cookie: `__Host-examshield_oidc=${browserBinding}` },
+        headers: { Cookie: `__Host-examshield_oidc=${bindingCookie}` },
       }),
       env,
     );
