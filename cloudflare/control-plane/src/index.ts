@@ -94,6 +94,11 @@ async function sha256(value: string): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+async function sha256Base64Url(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+  return base64Url(new Uint8Array(digest));
+}
+
 function constantTimeEqual(left: string, right: string): boolean {
   if (left.length !== right.length) return false;
   let mismatch = 0;
@@ -229,11 +234,13 @@ async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
   const state = randomToken();
   const nonce = randomToken();
   const browserBinding = randomToken();
+  const codeVerifier = randomToken();
+  const codeChallenge = await sha256Base64Url(codeVerifier);
   const now = Math.floor(Date.now() / 1000);
   const returnPath = safeReturnPath(url.searchParams.get("return_to"));
 
   await env.DB.prepare(
-    "INSERT INTO google_oauth_states (state_hash, browser_binding_hash, nonce_hash, return_path, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO google_oauth_states (state_hash, browser_binding_hash, nonce_hash, return_path, expires_at, created_at, code_verifier_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ).bind(
     await sha256(state),
     await sha256(browserBinding),
@@ -241,6 +248,7 @@ async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
     returnPath,
     now + OIDC_STATE_TTL_SECONDS,
     now,
+    await sha256(codeVerifier),
   ).run();
 
   await env.DB.prepare("DELETE FROM google_oauth_states WHERE expires_at <= ?").bind(now).run();
@@ -255,20 +263,23 @@ async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
     state,
     nonce,
     prompt: "select_account",
+    code_challenge: codeChallenge,
+    code_challenge_method: "S256",
   }).toString();
 
-  return redirect(authorization.toString(), [setCookie(OIDC_STATE_COOKIE, browserBinding, OIDC_STATE_TTL_SECONDS)]);
+  return redirect(authorization.toString(), [setCookie(OIDC_STATE_COOKIE, `${browserBinding}.${codeVerifier}`, OIDC_STATE_TTL_SECONDS)]);
 }
 
 async function completeGoogleLogin(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const state = url.searchParams.get("state") || "";
   const code = url.searchParams.get("code") || "";
-  const browserBinding = cookieValue(request, OIDC_STATE_COOKIE);
+  const bindingCookie = cookieValue(request, OIDC_STATE_COOKIE);
+  const [browserBinding, codeVerifier] = bindingCookie?.split(".") || [];
   const clearState = clearCookie(OIDC_STATE_COOKIE);
   const failureUrl = new URL("/login?error=google_auth_failed", env.APP_ORIGIN).toString();
 
-  if (!state || !code || !browserBinding || state.length > 2048 || code.length > 4096) {
+  if (!state || !code || !browserBinding || !codeVerifier || state.length > 2048 || code.length > 4096) {
     return redirect(failureUrl, [clearState]);
   }
 
@@ -276,8 +287,8 @@ async function completeGoogleLogin(request: Request, env: Env): Promise<Response
   const stateHash = await sha256(state);
   const bindingHash = await sha256(browserBinding);
   const pending = await env.DB.prepare(
-    "DELETE FROM google_oauth_states WHERE state_hash = ? AND browser_binding_hash = ? AND expires_at > ? RETURNING nonce_hash, return_path",
-  ).bind(stateHash, bindingHash, now).first<{ nonce_hash: string; return_path: string }>();
+    "DELETE FROM google_oauth_states WHERE state_hash = ? AND browser_binding_hash = ? AND code_verifier_hash = ? AND expires_at > ? RETURNING nonce_hash, return_path",
+  ).bind(stateHash, bindingHash, await sha256(codeVerifier), now).first<{ nonce_hash: string; return_path: string }>();
 
   if (!pending) return redirect(failureUrl, [clearState]);
 
@@ -292,6 +303,7 @@ async function completeGoogleLogin(request: Request, env: Env): Promise<Response
         client_secret: env.GOOGLE_CLIENT_SECRET,
         redirect_uri: env.GOOGLE_REDIRECT_URI,
         grant_type: "authorization_code",
+        code_verifier: codeVerifier,
       }),
     });
     if (!tokenResponse.ok) throw new Error("Google token exchange failed");
