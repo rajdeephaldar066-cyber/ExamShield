@@ -390,7 +390,7 @@ describe("ExamShield BYOC control plane", () => {
     const db = env.DB as ReturnType<typeof makeDatabase>;
     const sessionToken = "test-session-token";
     db.sessions.set(await digest(sessionToken), { user_id: "user-1", expires_at: Math.floor(Date.now() / 1000) + 3600 });
-    db.memberships.set("tenant-12345678-1234-1234-1234-123456789abc:user-1", "owner");
+    db.memberships.set("12345678-1234-1234-1234-123456789abc:user-1", "owner");
 
     const response = await app.fetch(
       new Request("https://control.example/api/cloudflare/oauth/start", {
@@ -400,7 +400,7 @@ describe("ExamShield BYOC control plane", () => {
           Cookie: "__Host-examshield_session=" + sessionToken,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ tenantId: "tenant-12345678-1234-1234-1234-123456789abc" }),
+        body: JSON.stringify({ tenantId: "12345678-1234-1234-1234-123456789abc" }),
       }),
       env,
     );
@@ -415,7 +415,7 @@ describe("ExamShield BYOC control plane", () => {
     const stored = [...db.cloudflareStates.values()][0];
     expect(stored.verifier_ciphertext).not.toMatch(/^[A-Za-z0-9_-]{64}$/);
     expect(stored.user_id).toBe("user-1");
-    expect(stored.tenant_id).toBe("tenant-12345678-1234-1234-1234-123456789abc");
+    expect(stored.tenant_id).toBe("12345678-1234-1234-1234-123456789abc");
   });
 
   it("does not start Cloudflare OAuth without a valid encryption key and client configuration", async () => {
@@ -424,7 +424,7 @@ describe("ExamShield BYOC control plane", () => {
       new Request("https://control.example/api/cloudflare/oauth/start", {
         method: "POST",
         headers: { Origin: "https://examshield.example", "content-type": "application/json" },
-        body: JSON.stringify({ tenantId: "tenant-12345678-1234-1234-1234-123456789abc" }),
+        body: JSON.stringify({ tenantId: "12345678-1234-1234-1234-123456789abc" }),
       }),
       env,
     );
