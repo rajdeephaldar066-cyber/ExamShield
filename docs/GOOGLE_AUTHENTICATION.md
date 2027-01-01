@@ -25,6 +25,8 @@ The control plane never returns Google's ID token, access token, client secret o
 | GET | `/api/auth/google/callback` | Validate callback, establish user and session |
 | GET | `/api/auth/me` | Return the current authenticated user's public profile |
 | POST | `/api/auth/logout` | Revoke the current server-side session and clear its cookie |
+| GET | `/api/tenants` | List the authenticated user's active workspaces and connection/provisioning state |
+| POST | `/api/tenants` | Create a personal or institution workspace and its owner/admin membership |
 
 Unauthenticated `/api/auth/me` requests return HTTP 401. Logout requires the configured application Origin. Unknown routes remain HTTP 404.
 
@@ -55,7 +57,7 @@ No production credentials are included in this repository. No live Google login 
 
 ## Remaining work
 
-This slice provides the server-side identity/session foundation only. It does not yet implement frontend sign-in UI, account/workspace onboarding, tenant selection, membership authorization, invitation redemption, Cloudflare OAuth or tenant provisioning.
+This slice provides the server-side identity/session foundation and initial workspace APIs. It does not yet implement frontend sign-in/onboarding UI, workspace switching UI, invitation creation/redemption, complete membership administration, Cloudflare token refresh/revocation lifecycle or tenant provisioning.
 
 The current automated tests use generated signing keys and mocked Google discovery/token/JWKS responses. They exercise the cryptographic verification path without real Google credentials. Production OAuth configuration and a real-browser login test remain deployment gates.
 
