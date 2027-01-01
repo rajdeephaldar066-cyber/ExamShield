@@ -4,6 +4,11 @@ interface Env {
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   GOOGLE_REDIRECT_URI: string;
+  CLOUDFLARE_OAUTH_CLIENT_ID: string;
+  CLOUDFLARE_OAUTH_CLIENT_SECRET: string;
+  CLOUDFLARE_OAUTH_REDIRECT_URI: string;
+  CLOUDFLARE_OAUTH_SCOPES: string;
+  CLOUDFLARE_TOKEN_ENCRYPTION_KEY: string;
 }
 
 interface GoogleDiscovery {
@@ -399,6 +404,229 @@ async function logout(request: Request, env: Env): Promise<Response> {
   return json({ success: true }, 200, { "set-cookie": clearCookie(SESSION_COOKIE) });
 }
 
+
+
+const CLOUDFLARE_AUTHORIZATION_ENDPOINT = "https://dash.cloudflare.com/oauth2/auth";
+const CLOUDFLARE_TOKEN_ENDPOINT = "https://dash.cloudflare.com/oauth2/token";
+const CLOUDFLARE_API_ORIGIN = "https://api.cloudflare.com/client/v4";
+const CLOUDFLARE_OAUTH_STATE_TTL_SECONDS = 10 * 60;
+const CLOUDFLARE_PENDING_TTL_SECONDS = 10 * 60;
+
+interface CloudflareTokenResponse {
+  access_token?: string;
+  refresh_token?: string;
+  token_type?: string;
+  expires_in?: number;
+  scope?: string;
+}
+interface CloudflareAccount { id: string; name: string; }
+
+function cloudflareConfigIsValid(env: Env): boolean {
+  try {
+    const app = new URL(env.APP_ORIGIN);
+    const callback = new URL(env.CLOUDFLARE_OAUTH_REDIRECT_URI);
+    const scopes = env.CLOUDFLARE_OAUTH_SCOPES.split(" ").filter(Boolean);
+    const secure = app.protocol === "https:" || (app.protocol === "http:" && app.hostname === "localhost");
+    return Boolean(env.CLOUDFLARE_OAUTH_CLIENT_ID && env.CLOUDFLARE_OAUTH_CLIENT_SECRET &&
+      env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY && secure && app.origin === env.APP_ORIGIN &&
+      callback.origin === app.origin && callback.pathname === "/api/cloudflare/oauth/callback" &&
+      !callback.search && !callback.hash && scopes.length > 0 && scopes.length <= 30 &&
+      scopes.every((scope) => /^[a-z][a-z0-9.-]{1,100}$/.test(scope)));
+  } catch { return false; }
+}
+
+async function encryptionKey(env: Env): Promise<CryptoKey> {
+  const raw = base64UrlToBytes(env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY);
+  if (raw.byteLength !== 32) throw new Error("Invalid token encryption key");
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+async function encryptSecret(value: string, env: Env): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await encryptionKey(env), encoder.encode(value));
+  return base64Url(iv) + "." + base64Url(new Uint8Array(ciphertext));
+}
+async function decryptSecret(value: string, env: Env): Promise<string> {
+  const parts = value.split(".");
+  if (parts.length !== 2) throw new Error("Malformed encrypted secret");
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: new Uint8Array(base64UrlToBytes(parts[0])) },
+    await encryptionKey(env), base64UrlToBytes(parts[1]),
+  );
+  return new TextDecoder().decode(plaintext);
+}
+async function authenticatedUserId(request: Request, env: Env): Promise<string | null> {
+  const token = cookieValue(request, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await env.DB.prepare(
+    "SELECT user_id FROM app_sessions WHERE session_hash = ? AND expires_at > ?",
+  ).bind(await sha256(token), Math.floor(Date.now() / 1000)).first<{ user_id: string }>();
+  return row?.user_id || null;
+}
+async function tenantRole(tenantId: string, userId: string, env: Env): Promise<string | null> {
+  const row = await env.DB.prepare(
+    "SELECT role FROM tenant_memberships WHERE tenant_id = ? AND user_id = ? AND status = 'active'",
+  ).bind(tenantId, userId).first<{ role: string }>();
+  return row?.role || null;
+}
+
+async function startCloudflareOAuth(request: Request, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  if (!cloudflareConfigIsValid(env)) return json({ error: "Cloudflare account connection is not configured." }, 503);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  let body: { tenantId?: string };
+  try { body = await request.json() as { tenantId?: string }; }
+  catch { return json({ error: "Invalid request body." }, 400); }
+  const tenantId = body.tenantId || "";
+  if (!/^[0-9a-f-]{36}$/i.test(tenantId)) return json({ error: "Invalid workspace." }, 400);
+  const role = await tenantRole(tenantId, userId, env);
+  if (role !== "owner" && role !== "institution_admin") return json({ error: "Workspace administrator access required." }, 403);
+
+  const state = randomToken();
+  const verifier = randomToken(48);
+  const challenge = await sha256Base64Url(verifier);
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    "INSERT INTO oauth_states (state_hash, user_id, tenant_id, code_verifier_ciphertext, return_path, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).bind(await sha256(state), userId, tenantId, await encryptSecret(verifier, env), "/settings/cloudflare",
+    now + CLOUDFLARE_OAUTH_STATE_TTL_SECONDS, now).run();
+
+  const authorization = new URL(CLOUDFLARE_AUTHORIZATION_ENDPOINT);
+  authorization.search = new URLSearchParams({
+    client_id: env.CLOUDFLARE_OAUTH_CLIENT_ID,
+    redirect_uri: env.CLOUDFLARE_OAUTH_REDIRECT_URI,
+    response_type: "code",
+    scope: env.CLOUDFLARE_OAUTH_SCOPES.trim().split(" ").join(" "),
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  }).toString();
+  return redirect(authorization.toString());
+}
+
+async function listCloudflareAccounts(accessToken: string): Promise<CloudflareAccount[]> {
+  const accounts: CloudflareAccount[] = [];
+  for (let page = 1; page <= 10; page++) {
+    const response = await fetch(CLOUDFLARE_API_ORIGIN + "/accounts?page=" + page + "&per_page=100", {
+      headers: { authorization: "Bearer " + accessToken, accept: "application/json" },
+    });
+    if (!response.ok) throw new Error("Cloudflare account lookup failed");
+    const payload = await response.json() as { success?: boolean; result?: CloudflareAccount[]; result_info?: { total_pages?: number } };
+    if (payload.success !== true || !Array.isArray(payload.result)) throw new Error("Invalid Cloudflare account response");
+    for (const account of payload.result) {
+      if (typeof account.id === "string" && /^[0-9a-f]{32}$/i.test(account.id) && typeof account.name === "string") {
+        accounts.push({ id: account.id, name: account.name });
+      }
+    }
+    if (!payload.result_info?.total_pages || page >= payload.result_info.total_pages) return accounts;
+  }
+  throw new Error("Cloudflare account list exceeds supported pagination limit");
+}
+
+async function completeCloudflareOAuth(request: Request, env: Env): Promise<Response> {
+  const failure = new URL("/settings/cloudflare?error=authorization_failed", env.APP_ORIGIN).toString();
+  if (!cloudflareConfigIsValid(env)) return redirect(failure);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return redirect(new URL("/login?error=session_expired", env.APP_ORIGIN).toString());
+  const url = new URL(request.url);
+  const state = url.searchParams.get("state") || "";
+  const code = url.searchParams.get("code") || "";
+  if (!state || !code || state.length > 2048 || code.length > 4096) return redirect(failure);
+
+  const now = Math.floor(Date.now() / 1000);
+  const pending = await env.DB.prepare(
+    "DELETE FROM oauth_states WHERE state_hash = ? AND user_id = ? AND expires_at > ? RETURNING tenant_id, code_verifier_ciphertext",
+  ).bind(await sha256(state), userId, now).first<{ tenant_id: string; code_verifier_ciphertext: string }>();
+  if (!pending) return redirect(failure);
+  const role = await tenantRole(pending.tenant_id, userId, env);
+  if (role !== "owner" && role !== "institution_admin") return redirect(failure);
+
+  try {
+    const verifier = await decryptSecret(pending.code_verifier_ciphertext, env);
+    const tokenResponse = await fetch(CLOUDFLARE_TOKEN_ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code,
+        client_id: env.CLOUDFLARE_OAUTH_CLIENT_ID,
+        client_secret: env.CLOUDFLARE_OAUTH_CLIENT_SECRET,
+        redirect_uri: env.CLOUDFLARE_OAUTH_REDIRECT_URI,
+        code_verifier: verifier,
+      }),
+    });
+    if (!tokenResponse.ok) throw new Error("Cloudflare token exchange failed");
+    const token = await tokenResponse.json() as CloudflareTokenResponse;
+    if (!token.access_token || token.token_type?.toLowerCase() !== "bearer") throw new Error("Invalid Cloudflare token response");
+    const accounts = await listCloudflareAccounts(token.access_token);
+    if (accounts.length === 0) throw new Error("No accessible Cloudflare accounts");
+    const timestamp = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      "INSERT INTO cloudflare_oauth_pending (pending_id, tenant_id, user_id, access_token_ciphertext, refresh_token_ciphertext, token_expires_at, granted_scopes_json, accessible_accounts_json, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id) DO UPDATE SET user_id = excluded.user_id, access_token_ciphertext = excluded.access_token_ciphertext, refresh_token_ciphertext = excluded.refresh_token_ciphertext, token_expires_at = excluded.token_expires_at, granted_scopes_json = excluded.granted_scopes_json, accessible_accounts_json = excluded.accessible_accounts_json, expires_at = excluded.expires_at, created_at = excluded.created_at",
+    ).bind(crypto.randomUUID(), pending.tenant_id, userId,
+      await encryptSecret(token.access_token, env),
+      token.refresh_token ? await encryptSecret(token.refresh_token, env) : null,
+      token.expires_in ? timestamp + token.expires_in : null,
+      JSON.stringify((token.scope || env.CLOUDFLARE_OAUTH_SCOPES).split(" ").filter(Boolean)),
+      JSON.stringify(accounts), timestamp + CLOUDFLARE_PENDING_TTL_SECONDS, timestamp).run();
+    return redirect(new URL("/settings/cloudflare?workspace=" + encodeURIComponent(pending.tenant_id) + "&select_account=1", env.APP_ORIGIN).toString());
+  } catch { return redirect(failure); }
+}
+
+async function pendingCloudflareAccounts(request: Request, env: Env): Promise<Response> {
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  const tenantId = new URL(request.url).searchParams.get("tenant_id") || "";
+  const role = await tenantRole(tenantId, userId, env);
+  if (role !== "owner" && role !== "institution_admin") return json({ error: "Workspace administrator access required." }, 403);
+  const row = await env.DB.prepare(
+    "SELECT accessible_accounts_json, expires_at FROM cloudflare_oauth_pending WHERE tenant_id = ? AND user_id = ? AND expires_at > ?",
+  ).bind(tenantId, userId, Math.floor(Date.now() / 1000)).first<{ accessible_accounts_json: string; expires_at: number }>();
+  if (!row) return json({ error: "No pending Cloudflare authorization. Connect the account again." }, 404);
+  return json({ accounts: JSON.parse(row.accessible_accounts_json), expiresAt: row.expires_at });
+}
+
+async function selectCloudflareAccount(request: Request, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  let body: { tenantId?: string; accountId?: string };
+  try { body = await request.json() as { tenantId?: string; accountId?: string }; }
+  catch { return json({ error: "Invalid request body." }, 400); }
+  const tenantId = body.tenantId || "";
+  const accountId = body.accountId || "";
+  if (!/^[0-9a-f-]{36}$/i.test(tenantId) || !/^[0-9a-f]{32}$/i.test(accountId)) {
+    return json({ error: "Invalid workspace or Cloudflare account." }, 400);
+  }
+  const role = await tenantRole(tenantId, userId, env);
+  if (role !== "owner" && role !== "institution_admin") return json({ error: "Workspace administrator access required." }, 403);
+  const now = Math.floor(Date.now() / 1000);
+  const pending = await env.DB.prepare(
+    "SELECT * FROM cloudflare_oauth_pending WHERE tenant_id = ? AND user_id = ? AND expires_at > ?",
+  ).bind(tenantId, userId, now).first<{
+    access_token_ciphertext: string; refresh_token_ciphertext: string | null;
+    token_expires_at: number | null; granted_scopes_json: string; accessible_accounts_json: string;
+  }>();
+  if (!pending) return json({ error: "Cloudflare authorization expired. Connect the account again." }, 404);
+  const accounts = JSON.parse(pending.accessible_accounts_json) as CloudflareAccount[];
+  const account = accounts.find((item) => item.id === accountId);
+  if (!account) return json({ error: "That account was not authorized in this session." }, 403);
+  const duplicate = await env.DB.prepare(
+    "SELECT tenant_id FROM cloudflare_connections WHERE cloudflare_account_id = ? AND tenant_id != ?",
+  ).bind(accountId, tenantId).first<{ tenant_id: string }>();
+  if (duplicate) return json({ error: "This Cloudflare account is already connected to another workspace." }, 409);
+
+  await env.DB.prepare(
+    "INSERT INTO cloudflare_connections (connection_id, tenant_id, cloudflare_account_id, oauth_access_token_ciphertext, oauth_refresh_token_ciphertext, token_expires_at, encryption_key_version, granted_scopes_json, connection_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'authorized', ?, ?) ON CONFLICT(tenant_id) DO UPDATE SET cloudflare_account_id = excluded.cloudflare_account_id, oauth_access_token_ciphertext = excluded.oauth_access_token_ciphertext, oauth_refresh_token_ciphertext = excluded.oauth_refresh_token_ciphertext, token_expires_at = excluded.token_expires_at, encryption_key_version = 1, granted_scopes_json = excluded.granted_scopes_json, connection_status = 'authorized', updated_at = excluded.updated_at",
+  ).bind(crypto.randomUUID(), tenantId, accountId, pending.access_token_ciphertext,
+    pending.refresh_token_ciphertext, pending.token_expires_at, pending.granted_scopes_json, now, now).run();
+  await env.DB.prepare("DELETE FROM cloudflare_oauth_pending WHERE tenant_id = ?").bind(tenantId).run();
+  await env.DB.prepare("UPDATE tenant_deployments SET provisioning_step = 'authorized', updated_at = ? WHERE tenant_id = ?").bind(now, tenantId).run();
+  await env.DB.prepare(
+    "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'cloudflare.account_connected', ?, ?)",
+  ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ cloudflare_account_id: accountId }), now).run();
+  return json({ connected: true, account: { id: account.id, name: account.name } });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -444,6 +672,21 @@ export default {
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       return withCors(await logout(request, env), origin, env);
+    }
+
+    if (url.pathname === "/api/cloudflare/oauth/start" && request.method === "POST") {
+      try { return withCors(await startCloudflareOAuth(request, env), origin, env); }
+      catch { return json({ error: "Unable to start Cloudflare authorization." }, 503); }
+    }
+    if (url.pathname === "/api/cloudflare/oauth/callback" && request.method === "GET") {
+      return completeCloudflareOAuth(request, env);
+    }
+    if (url.pathname === "/api/cloudflare/accounts/pending" && request.method === "GET") {
+      return withCors(await pendingCloudflareAccounts(request, env), origin, env);
+    }
+    if (url.pathname === "/api/cloudflare/accounts/select" && request.method === "POST") {
+      try { return withCors(await selectCloudflareAccount(request, env), origin, env); }
+      catch { return json({ error: "Unable to connect the selected Cloudflare account." }, 503); }
     }
 
     return json({ error: "Not found." }, 404, corsHeaders(origin, env));
