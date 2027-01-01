@@ -490,6 +490,7 @@ async function startCloudflareOAuth(request: Request, env: Env): Promise<Respons
     "INSERT INTO oauth_states (state_hash, user_id, tenant_id, code_verifier_ciphertext, return_path, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ).bind(await sha256(state), userId, tenantId, await encryptSecret(verifier, env), "/settings/cloudflare",
     now + CLOUDFLARE_OAUTH_STATE_TTL_SECONDS, now).run();
+  await env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(now).run();
 
   const authorization = new URL(CLOUDFLARE_AUTHORIZATION_ENDPOINT);
   authorization.search = new URLSearchParams({
