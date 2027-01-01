@@ -469,6 +469,72 @@ async function tenantRole(tenantId: string, userId: string, env: Env): Promise<s
   return row?.role || null;
 }
 
+
+
+async function listTenantWorkspaces(request: Request, env: Env): Promise<Response> {
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  const result = await env.DB.prepare(
+    "SELECT t.tenant_id, t.tenant_type, t.display_name, t.status, m.role, c.cloudflare_account_id, c.connection_status, d.provisioning_step FROM tenant_memberships m JOIN tenants t ON t.tenant_id = m.tenant_id LEFT JOIN cloudflare_connections c ON c.tenant_id = t.tenant_id LEFT JOIN tenant_deployments d ON d.tenant_id = t.tenant_id WHERE m.user_id = ? AND m.status = 'active' ORDER BY t.created_at ASC",
+  ).bind(userId).all<{
+    tenant_id: string; tenant_type: string; display_name: string; status: string; role: string;
+    cloudflare_account_id: string | null; connection_status: string | null; provisioning_step: string | null;
+  }>();
+  return json({ workspaces: result.results || [] });
+}
+
+async function createTenantWorkspace(request: Request, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  let body: { type?: string; name?: string };
+  try { body = await request.json() as { type?: string; name?: string }; }
+  catch { return json({ error: "Invalid request body." }, 400); }
+  if (body.type !== "personal" && body.type !== "institution") {
+    return json({ error: "Workspace type must be personal or institution." }, 400);
+  }
+  const name = (body.name || (body.type === "personal" ? "Personal workspace" : "")).trim();
+  if (name.length < 1 || name.length > 160) return json({ error: "Workspace name must be between 1 and 160 characters." }, 400);
+  if (body.type === "personal") {
+    const existing = await env.DB.prepare(
+      "SELECT tenant_id FROM tenants WHERE owner_user_id = ? AND tenant_type = 'personal' AND status != 'disconnected' LIMIT 1",
+    ).bind(userId).first<{ tenant_id: string }>();
+    if (existing) return json({ error: "A personal workspace already exists for this account." }, 409);
+  }
+
+  const tenantId = crypto.randomUUID();
+  const now = Math.floor(Date.now() / 1000);
+  const suffix = tenantId.replaceAll("-", "").slice(0, 16);
+  const workerName = "examshield-" + suffix;
+  const databaseName = "examshield-data-" + suffix;
+  const role = body.type === "personal" ? "owner" : "institution_admin";
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO tenants (tenant_id, tenant_type, display_name, owner_user_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'provisioning', ?, ?)",
+    ).bind(tenantId, body.type, name, userId, now, now),
+    env.DB.prepare(
+      "INSERT INTO tenant_memberships (tenant_id, user_id, role, status, joined_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
+    ).bind(tenantId, userId, role, now, now),
+    env.DB.prepare(
+      "INSERT INTO tenant_deployments (tenant_id, worker_name, d1_database_name, provisioning_step, updated_at) VALUES (?, ?, ?, 'pending_authorization', ?)",
+    ).bind(tenantId, workerName, databaseName, now),
+    env.DB.prepare(
+      "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'tenant.created', ?, ?)",
+    ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ tenant_type: body.type }), now),
+  ]);
+  return json({
+    workspace: {
+      id: tenantId,
+      type: body.type,
+      name,
+      role,
+      status: "provisioning",
+      cloudflareConnected: false,
+      provisioningStep: "pending_authorization",
+    },
+  }, 201);
+}
+
 async function startCloudflareOAuth(request: Request, env: Env): Promise<Response> {
   if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
   if (!cloudflareConfigIsValid(env)) return json({ error: "Cloudflare account connection is not configured." }, 503);
@@ -673,6 +739,15 @@ export default {
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       return withCors(await logout(request, env), origin, env);
+    }
+
+    if (url.pathname === "/api/tenants" && request.method === "GET") {
+      try { return withCors(await listTenantWorkspaces(request, env), origin, env); }
+      catch { return json({ error: "Unable to load workspaces." }, 503); }
+    }
+    if (url.pathname === "/api/tenants" && request.method === "POST") {
+      try { return withCors(await createTenantWorkspace(request, env), origin, env); }
+      catch { return json({ error: "Unable to create workspace." }, 503); }
     }
 
     if (url.pathname === "/api/cloudflare/oauth/start" && request.method === "POST") {
