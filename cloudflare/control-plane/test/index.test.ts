@@ -198,6 +198,16 @@ describe("ExamShield BYOC control plane", () => {
     expect(response.headers.get("set-cookie")).toContain("SameSite=Lax");
   });
 
+  it("refuses an off-origin or malformed Google callback configuration", async () => {
+    const env = makeEnv({ GOOGLE_REDIRECT_URI: "https://attacker.example/steal" });
+    const response = await app.fetch(
+      new Request("https://control.example/api/auth/google/start"),
+      env,
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: "Google sign-in is not configured correctly." });
+  });
+
   it("rejects a callback without the browser binding and consumes no identity", async () => {
     const env = makeEnv();
     const response = await app.fetch(
