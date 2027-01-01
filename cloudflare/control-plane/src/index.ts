@@ -492,6 +492,7 @@ async function createInvitation(request: Request, tenantId: string, env: Env): P
   catch { return json({ error: "Invalid request body." }, 400); }
   const days = body.expiresInDays ?? 7;
   if (!Number.isInteger(days) || days < 1 || days > 30) return json({ error: "Invitation expiry must be between 1 and 30 days." }, 400);
+  if (body.intendedEmail !== undefined && typeof body.intendedEmail !== "string") return json({ error: "Invalid invitation email address." }, 400);
   const email = body.intendedEmail?.trim().toLowerCase() || null;
   if (email && (email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
     return json({ error: "Invalid invitation email address." }, 400);
@@ -554,16 +555,17 @@ async function redeemInvitation(request: Request, env: Env): Promise<Response> {
   let body: { code?: string };
   try { body = await request.json() as { code?: string }; }
   catch { return json({ error: "Invalid request body." }, 400); }
+  if (body.code !== undefined && typeof body.code !== "string") return json({ error: "Invalid or expired invitation code." }, 400);
   const code = (body.code || "").trim();
   if (!/^[A-Za-z0-9_-]{32}$/.test(code)) return json({ error: "Invalid or expired invitation code." }, 400);
   const now = Math.floor(Date.now() / 1000);
   const codeHash = await sha256(code);
   const statements = await env.DB.batch([
     env.DB.prepare(
-      "UPDATE invitations SET redeemed_by_user_id = ?, redeemed_at = ? WHERE code_hash = ? AND redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id = invitations.tenant_id AND t.tenant_type = 'institution') AND (intended_email IS NULL OR lower(intended_email) = (SELECT lower(email) FROM users WHERE user_id = ?)) RETURNING tenant_id, intended_role",
+      "UPDATE invitations SET redeemed_by_user_id = ?, redeemed_at = ? WHERE code_hash = ? AND redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND intended_role = 'teacher' AND EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id = invitations.tenant_id AND t.tenant_type = 'institution') AND (intended_email IS NULL OR lower(intended_email) = (SELECT lower(email) FROM users WHERE user_id = ?)) RETURNING tenant_id, intended_role",
     ).bind(userId, now, codeHash, now, userId),
     env.DB.prepare(
-      "INSERT INTO tenant_memberships (tenant_id, user_id, role, status, joined_at, updated_at) SELECT tenant_id, ?, intended_role, 'active', ?, ? FROM invitations WHERE code_hash = ? AND redeemed_by_user_id = ? AND redeemed_at = ? RETURNING tenant_id, role",
+      "INSERT INTO tenant_memberships (tenant_id, user_id, role, status, joined_at, updated_at) SELECT tenant_id, ?, intended_role, 'active', ?, ? FROM invitations WHERE code_hash = ? AND intended_role = 'teacher' AND redeemed_by_user_id = ? AND redeemed_at = ? RETURNING tenant_id, role",
     ).bind(userId, now, now, codeHash, userId, now),
   ]);
   const membership = statements[1]?.results?.[0] as { tenant_id: string; role: string } | undefined;
@@ -596,6 +598,7 @@ async function createTenantWorkspace(request: Request, env: Env): Promise<Respon
   if (body.type !== "personal" && body.type !== "institution") {
     return json({ error: "Workspace type must be personal or institution." }, 400);
   }
+  if (body.name !== undefined && typeof body.name !== "string") return json({ error: "Workspace name must be text." }, 400);
   const name = (body.name || (body.type === "personal" ? "Personal workspace" : "")).trim();
   if (name.length < 1 || name.length > 160) return json({ error: "Workspace name must be between 1 and 160 characters." }, 400);
   if (body.type === "personal") {
