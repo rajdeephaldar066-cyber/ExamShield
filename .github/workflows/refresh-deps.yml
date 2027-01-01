@@ -26,6 +26,7 @@ jobs:
         working-directory: ./frontend
         run: |
           npm install --package-lock-only --ignore-scripts
+          npm dedupe --ignore-scripts
           npm audit fix --ignore-scripts
           npm audit --audit-level=high
           npm ls --depth=0
