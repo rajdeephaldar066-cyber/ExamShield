@@ -2,17 +2,20 @@
 
 import React, { useEffect, useState } from "react";
 import {
-  ExamBundle,
   ExamDraft,
   ExamQuestion,
-  buildStudentShareUrl,
   clearTeacherApiKey,
-  generateExamId,
   getSavedTeacherApiKey,
   parseFileWithGemini,
   parseTextWithGemini,
   saveTeacherApiKey,
 } from "@/lib/serverless";
+import {
+  checkTeacherServer,
+  normalizeApiBaseUrl,
+  publishExam,
+  PublishedExamResponse,
+} from "@/lib/api";
 
 const SAMPLE_EXAM: ExamDraft = {
   title: "Sample Science Assessment",
@@ -57,12 +60,17 @@ export default function TeacherStudioPage() {
   const [statusMsg, setStatusMsg] = useState<string>("");
 
   const [draft, setDraft] = useState<ExamDraft | null>(null);
-  const [publishedBundle, setPublishedBundle] = useState<ExamBundle | null>(null);
+  const [backendUrl, setBackendUrl] = useState<string>("");
+  const [maxStudents, setMaxStudents] = useState<number>(30);
+  const [publishing, setPublishing] = useState<boolean>(false);
+  const [publishedExam, setPublishedExam] = useState<PublishedExamResponse | null>(null);
   const [shareUrl, setShareUrl] = useState<string>("");
+  const [trackingUrl, setTrackingUrl] = useState<string>("");
   const [copied, setCopied] = useState<boolean>(false);
 
   useEffect(() => {
     setApiKey(getSavedTeacherApiKey());
+    setBackendUrl(process.env.NEXT_PUBLIC_API_URL || "");
   }, []);
 
   const handleSaveApiKey = (e: React.FormEvent) => {
@@ -92,7 +100,9 @@ export default function TeacherStudioPage() {
   const handleParse = async () => {
     setErrorMsg("");
     setStatusMsg("");
-    setPublishedBundle(null);
+    setPublishedExam(null);
+    setShareUrl("");
+    setTrackingUrl("");
 
     if (!apiKey) {
       setShowKeyModal(true);
@@ -128,7 +138,9 @@ export default function TeacherStudioPage() {
 
   const handleLoadSample = () => {
     setErrorMsg("");
-    setPublishedBundle(null);
+    setPublishedExam(null);
+    setShareUrl("");
+    setTrackingUrl("");
     setDraft(JSON.parse(JSON.stringify(SAMPLE_EXAM)));
     setStatusMsg(
       "Loaded sample exam. Edit questions if needed and click Generate Student Link."
@@ -202,7 +214,7 @@ export default function TeacherStudioPage() {
     });
   };
 
-  const handlePublish = () => {
+  const handlePublish = async () => {
     if (!draft) return;
     setErrorMsg("");
     setStatusMsg("");
@@ -224,22 +236,56 @@ export default function TeacherStudioPage() {
       );
       return;
     }
+    if (!Number.isInteger(maxStudents) || maxStudents < 1 || maxStudents > 500) {
+      setErrorMsg("The student limit must be a whole number between 1 and 500.");
+      return;
+    }
 
-    const bundle: ExamBundle = {
-      exam_id: generateExamId(),
-      title: draft.title.trim(),
-      time_limit_minutes: draft.time_limit_minutes,
-      questions: draft.questions,
-      created_at: Date.now(),
-    };
+    setPublishing(true);
+    try {
+      const apiBase = normalizeApiBaseUrl(backendUrl);
+      await checkTeacherServer(apiBase);
+      const published = await publishExam(
+        {
+          title: draft.title.trim(),
+          time_limit_minutes: draft.time_limit_minutes,
+          questions: draft.questions,
+        },
+        maxStudents,
+        apiBase
+      );
 
-    const url = buildStudentShareUrl(bundle);
-    setPublishedBundle(bundle);
-    setShareUrl(url);
-    setCopied(false);
-    setStatusMsg(
-      "Student exam link created! It works on any phone, laptop, or tablet with zero backend server."
-    );
+      const appBase = window.location.pathname.replace(/\/+$/, "");
+      const query = new URLSearchParams({
+        id: published.exam_id,
+        api: apiBase,
+      }).toString();
+      const origin = window.location.origin;
+      const studentUrl = origin + appBase + "/exam/?" + query;
+      const teacherUrl =
+        origin +
+        appBase +
+        "/tracking/?" +
+        query +
+        "#token=" +
+        encodeURIComponent(published.teacher_token);
+
+      setPublishedExam(published);
+      setShareUrl(studentUrl);
+      setTrackingUrl(teacherUrl);
+      setCopied(false);
+      setStatusMsg(
+        "Exam published to the teacher-hosted server. Keep that computer and its server running until all students finish."
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "Could not publish the exam to the teacher server."
+      );
+    } finally {
+      setPublishing(false);
+    }
   };
 
   const handleCopyLink = async () => {
@@ -267,7 +313,7 @@ export default function TeacherStudioPage() {
               </h1>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              100% Serverless • Works on Phone, Windows, Linux &amp; Android • Zero backend required
+              Teacher-hosted live sessions • Student attempts and grading are server-recorded
             </p>
           </div>
 
@@ -472,6 +518,42 @@ export default function TeacherStudioPage() {
               </div>
             </div>
 
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-600">
+                  Teacher Server HTTPS URL
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={backendUrl}
+                  onChange={(e) => setBackendUrl(e.target.value)}
+                  placeholder="https://your-secure-tunnel.example"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                />
+                <p className="mt-1 text-xs text-slate-500">
+                  The teacher's computer must run the backend and expose it through a secure HTTPS tunnel.
+                </p>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600">
+                  Maximum Student Attempts
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  step={1}
+                  value={maxStudents}
+                  onChange={(e) => setMaxStudents(Math.min(500, Math.max(1, Number(e.target.value) || 1)))}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                />
+                <p className="mt-1 text-xs text-slate-500">
+                  The server rejects new devices after this number of attempts is registered.
+                </p>
+              </div>
+            </div>
+
             <div className="mt-6 space-y-4">
               {draft.questions.map((q, idx) => (
                 <div
@@ -546,7 +628,7 @@ export default function TeacherStudioPage() {
 
                   <div className="mt-3">
                     <label className="block text-xs font-medium text-slate-600">
-                      Correct Answer (used for instant on-device grading)
+                      Correct Answer (kept on the teacher server; not sent to students)
                     </label>
                     <input
                       type="text"
@@ -566,37 +648,49 @@ export default function TeacherStudioPage() {
             <div className="mt-6 flex justify-end">
               <button
                 onClick={handlePublish}
-                className="rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                disabled={publishing}
+                className="rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Generate Shareable Student Link
+                {publishing ? "Publishing to Teacher Server..." : "Publish Exam & Generate Links"}
               </button>
             </div>
           </section>
         )}
 
-        {/* Step 3: Shareable Link */}
-        {publishedBundle && shareUrl && (
+        {/* Step 3: Student and teacher links */}
+        {publishedExam && shareUrl && trackingUrl && (
           <section className="rounded-2xl border border-emerald-200 bg-white p-6 shadow-sm">
             <h2 className="text-lg font-semibold text-slate-900">
-              3. Separate Student Exam Link Ready
+              3. Exam Session Published
             </h2>
-            <p className="mt-1 text-sm text-slate-500">
-              The entire exam ({publishedBundle.questions.length} questions,{" "}
-              {publishedBundle.time_limit_minutes} min) is embedded inside this
-              link. No server needed — students get instant grading, crash
-              recovery, and retake blocking right on their device.
+            <p className="mt-1 text-sm text-slate-600">
+              {publishedExam.title} is hosted by the teacher's computer. The answer key stays on that server;
+              students receive only the questions. Keep the server and secure tunnel online until the session completes.
             </p>
+            <div className="mt-3 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Student limit</p>
+                <p className="text-lg font-semibold text-slate-900">{publishedExam.max_students}</p>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Questions</p>
+                <p className="text-lg font-semibold text-slate-900">{draft?.questions.length ?? 0}</p>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Exam duration</p>
+                <p className="text-lg font-semibold text-slate-900">{draft?.time_limit_minutes ?? 0} min</p>
+              </div>
+            </div>
 
-            <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-              <code className="max-h-24 flex-1 overflow-y-auto break-all text-xs font-medium text-indigo-700">
-                {shareUrl}
-              </code>
-              <div className="flex gap-2">
+            <div className="mt-5">
+              <p className="text-sm font-semibold text-slate-800">Student exam link</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <code className="max-h-24 flex-1 overflow-y-auto break-all text-xs font-medium text-indigo-700">{shareUrl}</code>
                 <button
                   onClick={handleCopyLink}
                   className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
                 >
-                  {copied ? "Copied!" : "Copy Link"}
+                  {copied ? "Copied!" : "Copy Student Link"}
                 </button>
                 <a
                   href={shareUrl}
@@ -605,6 +699,37 @@ export default function TeacherStudioPage() {
                   className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                 >
                   Open Student View ↗
+                </a>
+              </div>
+            </div>
+
+            <div className="mt-5">
+              <p className="text-sm font-semibold text-slate-800">Teacher tracking page</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Keep this private. It contains the access token for the live results dashboard.
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <code className="max-h-24 flex-1 overflow-y-auto break-all text-xs font-medium text-emerald-700">{trackingUrl}</code>
+                <button
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(trackingUrl);
+                      setStatusMsg("Teacher tracking link copied.");
+                    } catch {
+                      setErrorMsg("Could not copy the tracking link automatically.");
+                    }
+                  }}
+                  className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  Copy Tracking Link
+                </button>
+                <a
+                  href={trackingUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Open Tracking ↗
                 </a>
               </div>
             </div>
