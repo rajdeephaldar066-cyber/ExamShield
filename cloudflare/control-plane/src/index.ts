@@ -430,7 +430,7 @@ function cloudflareConfigIsValid(env: Env): boolean {
     return Boolean(env.CLOUDFLARE_OAUTH_CLIENT_ID && env.CLOUDFLARE_OAUTH_CLIENT_SECRET &&
       env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY && secure && app.origin === env.APP_ORIGIN &&
       callback.origin === app.origin && callback.pathname === "/api/cloudflare/oauth/callback" &&
-      !callback.search && !callback.hash && scopes.length > 0 && scopes.length <= 30 &&
+      !callback.search && !callback.hash && scopes.length > 0 && scopes.length <= 30 && scopes.includes("account.read") &&
       scopes.every((scope) => /^[a-z][a-z0-9.-]{1,100}$/.test(scope)));
   } catch { return false; }
 }
