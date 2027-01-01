@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_memberships_user ON tenant_memberships(user_id, s
 CREATE TABLE IF NOT EXISTS cloudflare_connections (
   connection_id TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL UNIQUE REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-  cloudflare_account_id TEXT NOT NULL,
+  cloudflare_account_id TEXT NOT NULL UNIQUE,
   oauth_access_token_ciphertext BLOB NOT NULL,
   oauth_refresh_token_ciphertext BLOB,
   token_expires_at INTEGER,
