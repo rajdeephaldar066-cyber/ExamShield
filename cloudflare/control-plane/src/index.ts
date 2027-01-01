@@ -29,6 +29,7 @@ interface GoogleClaims {
   sub: string;
   exp: number;
   iat: number;
+  nbf?: number;
   nonce: string;
   email: string;
   email_verified: boolean;
@@ -73,6 +74,12 @@ function corsHeaders(origin: string, env: Env): HeadersInit {
     "access-control-allow-credentials": "true",
     "vary": "Origin",
   };
+}
+
+function withCors(response: Response, origin: string, env: Env): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(corsHeaders(origin, env))) headers.set(key, value);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 function randomToken(bytes = 32): string {
@@ -195,6 +202,7 @@ async function verifyGoogleIdToken(idToken: string, env: Env, expectedNonceHash:
     !Number.isFinite(claims.iat) ||
     claims.iat > now + 60 ||
     claims.iat < now - 10 * 60 ||
+    (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now + 60)) ||
     typeof claims.sub !== "string" ||
     claims.sub.length < 1 ||
     claims.sub.length > 255 ||
@@ -385,22 +393,22 @@ export default {
 
     if (url.pathname === "/api/auth/google/start" && request.method === "GET") {
       try {
-        return await startGoogleLogin(request, env);
+        return withCors(await startGoogleLogin(request, env), origin, env);
       } catch {
         return json({ error: "Unable to start Google sign-in." }, 503);
       }
     }
 
     if (url.pathname === "/api/auth/google/callback" && request.method === "GET") {
-      return completeGoogleLogin(request, env);
+      return withCors(await completeGoogleLogin(request, env), origin, env);
     }
 
     if (url.pathname === "/api/auth/me" && request.method === "GET") {
-      return currentUser(request, env);
+      return withCors(await currentUser(request, env), origin, env);
     }
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
-      return logout(request, env);
+      return withCors(await logout(request, env), origin, env);
     }
 
     return json({ error: "Not found." }, 404, corsHeaders(origin, env));
