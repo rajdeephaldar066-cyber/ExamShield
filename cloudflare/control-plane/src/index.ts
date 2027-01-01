@@ -86,7 +86,7 @@ function randomToken(bytes = 32): string {
   const data = crypto.getRandomValues(new Uint8Array(bytes));
   let binary = "";
   for (const value of data) binary += String.fromCharCode(value);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return btoa(binary).replace(/[+]/g, "-").replace(/[/]/g, "_").replace(/=+$/g, "");
 }
 
 async function sha256(value: string): Promise<string> {
