@@ -57,7 +57,7 @@ No production credentials are included in this repository. No live Google login 
 
 ## Remaining work
 
-This slice provides the server-side identity/session foundation and initial workspace APIs. It does not yet implement frontend sign-in/onboarding UI, workspace switching UI, invitation creation/redemption, complete membership administration, Cloudflare token refresh/revocation lifecycle or tenant provisioning.
+This slice provides the server-side identity/session foundation, initial workspace APIs and institution invitation endpoints. It does not yet implement frontend sign-in/onboarding UI, workspace switching and invitation management UI, complete membership administration, Cloudflare token refresh/revocation lifecycle or tenant provisioning. See [institution workspaces and teacher invitations](INSTITUTION_INVITATIONS.md).
 
 The current automated tests use generated signing keys and mocked Google discovery/token/JWKS responses. They exercise the cryptographic verification path without real Google credentials. Production OAuth configuration and a real-browser login test remain deployment gates.
 
