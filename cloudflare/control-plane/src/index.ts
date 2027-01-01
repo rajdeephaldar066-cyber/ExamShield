@@ -223,14 +223,27 @@ async function verifyGoogleIdToken(idToken: string, env: Env, expectedNonceHash:
   return claims;
 }
 
+function googleConfigIsValid(env: Env): boolean {
+  try {
+    const app = new URL(env.APP_ORIGIN);
+    const callback = new URL(env.GOOGLE_REDIRECT_URI);
+    const secureOrigin = app.protocol === "https:" || (app.protocol === "http:" && app.hostname === "localhost");
+    return secureOrigin && app.origin === env.APP_ORIGIN && callback.origin === app.origin &&
+      callback.pathname === "/api/auth/google/callback" && !callback.search && !callback.hash;
+  } catch {
+    return false;
+  }
+}
+
 async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
   const origin = request.headers.get("Origin");
   if (origin && origin !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
 
-  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REDIRECT_URI) {
-    return json({ error: "Google sign-in is not configured." }, 503);
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REDIRECT_URI || !googleConfigIsValid(env)) {
+    return json({ error: "Google sign-in is not configured correctly." }, 503);
   }
 
+  const discovery = await googleDiscovery();
   const url = new URL(request.url);
   const state = randomToken();
   const nonce = randomToken();
@@ -254,7 +267,6 @@ async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
 
   await env.DB.prepare("DELETE FROM google_oauth_states WHERE expires_at <= ?").bind(now).run();
 
-  const discovery = await googleDiscovery();
   const authorization = new URL(discovery.authorization_endpoint);
   authorization.search = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
