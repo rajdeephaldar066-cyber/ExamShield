@@ -35,7 +35,7 @@ Configure these values for the control-plane Worker:
 - `APP_ORIGIN`: exact canonical origin of the ExamShield application, with no trailing slash.
 - `GOOGLE_CLIENT_ID`: OAuth client ID created in Google Cloud Console.
 - `GOOGLE_CLIENT_SECRET`: OAuth client secret, configured as a Worker secret and never committed.
-- `GOOGLE_REDIRECT_URI`: exact registered callback URL ending in `/api/auth/google/callback`.
+- `GOOGLE_REDIRECT_URI`: exact registered callback URL ending in `/api/auth/google/callback`. It must share the exact origin in `APP_ORIGIN`; production origins must use HTTPS (HTTP localhost is allowed for local development).
 
 For local development, use an untracked `.dev.vars` file. Never commit it. For a deployed Worker, use Wrangler secrets for `GOOGLE_CLIENT_SECRET`; configure the client ID and redirect URI as Worker variables or secrets according to the deployment policy.
 
