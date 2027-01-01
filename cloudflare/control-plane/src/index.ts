@@ -177,7 +177,7 @@ async function verifyGoogleIdToken(idToken: string, env: Env, expectedNonceHash:
   const jwksResponse = await fetch(discovery.jwks_uri, { headers: { accept: "application/json" } });
   if (!jwksResponse.ok) throw new Error("Google signing keys unavailable");
   const jwks = await jwksResponse.json() as { keys: GoogleJwk[] };
-  const jwk = jwks.keys.find((key) => key.kid === header.kid && key.kty === "RSA" && (!key.alg || key.alg === "RS256"));
+  const jwk = jwks.keys.find((key) => key.kid === header.kid && key.kty === "RSA" && (!key.alg || key.alg === "RS256") && (!key.use || key.use === "sig"));
   if (!jwk) throw new Error("Unknown Google signing key");
 
   const publicKey = await crypto.subtle.importKey(
@@ -201,7 +201,8 @@ async function verifyGoogleIdToken(idToken: string, env: Env, expectedNonceHash:
   if (
     (claims.iss !== "https://accounts.google.com" && claims.iss !== "accounts.google.com") ||
     !audienceMatches ||
-    (Array.isArray(claims.aud) && claims.azp !== env.GOOGLE_CLIENT_ID) ||
+    (claims.azp !== undefined && claims.azp !== env.GOOGLE_CLIENT_ID) ||
+    (Array.isArray(claims.aud) && claims.aud.length > 1 && !claims.azp) ||
     !Number.isFinite(claims.exp) ||
     claims.exp <= now ||
     !Number.isFinite(claims.iat) ||
