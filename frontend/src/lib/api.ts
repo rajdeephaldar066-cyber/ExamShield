@@ -21,6 +21,7 @@ export interface PublishedExamResponse {
   max_students: number;
   teacher_token: string;
   created_at: number;
+  student_codes: string[];
 }
 
 export interface StudentQuestion {
@@ -174,6 +175,7 @@ export async function startStudentAttempt(
   examId: string,
   studentName: string,
   clientId: string,
+  accessCode: string,
   apiBaseUrl: string
 ): Promise<AttemptStartResponse> {
   const base = normalizeApiBaseUrl(apiBaseUrl);
@@ -182,7 +184,7 @@ export async function startStudentAttempt(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ student_name: studentName, client_id: clientId }),
+      body: JSON.stringify({ student_name: studentName, client_id: clientId, access_code: accessCode }),
     }
   );
   return handleResponse(res);

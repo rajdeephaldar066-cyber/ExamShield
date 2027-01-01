@@ -1,0 +1,43 @@
+name: Refresh frontend dependency lock
+
+on:
+  push:
+    branches:
+      - feat/teacher-hosted-live-tracking
+
+permissions:
+  contents: write
+
+jobs:
+  refresh-lock:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout feature branch
+        uses: actions/checkout@v7
+        with:
+          ref: feat/teacher-hosted-live-tracking
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Regenerate lockfile and repair compatible advisories
+        working-directory: ./frontend
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          npm audit fix --ignore-scripts
+          npm audit --audit-level=high
+          npm ls --depth=0
+
+      - name: Commit regenerated lockfile
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- frontend/package.json frontend/package-lock.json; then
+            echo "Dependency manifests are already current."
+          else
+            git add frontend/package.json frontend/package-lock.json
+            git commit -m "Fix frontend dependency vulnerabilities"
+            git push origin HEAD:feat/teacher-hosted-live-tracking
+          fi

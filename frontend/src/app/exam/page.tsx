@@ -110,6 +110,7 @@ function StudentExamContent() {
 
   const [stage, setStage] = useState<"intro" | "active" | "submitted">("intro");
   const [studentName, setStudentName] = useState("");
+  const [accessCode, setAccessCode] = useState("");
   const [resumedSession, setResumedSession] = useState(false);
   const [starting, setStarting] = useState(false);
   const [attemptId, setAttemptId] = useState("");
@@ -315,8 +316,8 @@ function StudentExamContent() {
 
   const handleStartExam = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!exam || !studentName.trim() || !examId || !apiBaseUrl) {
-      setErrorMsg("Enter your full name before starting.");
+    if (!exam || !studentName.trim() || !accessCode.trim() || !examId || !apiBaseUrl) {
+      setErrorMsg("Enter your full name and student access code before starting.");
       return;
     }
 
@@ -329,6 +330,7 @@ function StudentExamContent() {
         examId,
         studentName.trim(),
         clientIdRef.current || getClientId(),
+        accessCode.trim(),
         apiBaseUrl
       );
 
@@ -482,6 +484,22 @@ function StudentExamContent() {
                 onChange={(e) => setStudentName(e.target.value)}
                 placeholder="Enter your full name"
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">Student Access Code</label>
+              <input
+                type="text"
+                required
+                minLength={8}
+                maxLength={32}
+                autoCapitalize="characters"
+                autoComplete="off"
+                value={accessCode}
+                onChange={(e) => setAccessCode(e.target.value.toUpperCase().replace(/\s/g, ""))}
+                placeholder="Enter the code given by your teacher"
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm uppercase tracking-widest text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
               />
             </div>
 

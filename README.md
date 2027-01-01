@@ -42,11 +42,12 @@ Do not enter http://localhost:8000 into the public GitHub Pages site. On a stude
 2. Start the secure tunnel and copy its HTTPS address.
 3. Open the ExamShield Teacher Studio and enter the tunnel address.
 4. Set **Maximum Student Attempts** to the number of students expected to sit the exam.
-5. Publish the exam. Share only the **Student exam link** with students.
-6. Keep the **Teacher tracking page** private. It contains a bearer token that grants access to the session results.
-7. Keep the teacher computer, FastAPI process and tunnel online until the session is complete.
+5. Publish the exam. The Teacher Studio displays one unique access code per configured student. Distribute one code to each student individually; do not post the full code list publicly.
+6. Share only the **Student exam link** with students. Each student enters their name and assigned access code before starting.
+7. Keep the **Teacher tracking page** private. It contains a bearer token that grants access to the session results.
+8. Keep the teacher computer, FastAPI process and tunnel online until the session is complete.
 
-The server enforces the maximum number of registered attempts. It accepts one attempt per browser-generated client ID, resumes an existing active attempt from the same browser, and rejects a new attempt after the configured limit is reached.
+The server enforces the maximum number of registered attempts and validates a unique, single-use student access code for each attempt. Codes are stored as hashes on the teacher server. A redeemed code is bound to its registered browser attempt and cannot be reused on another device. The browser-generated client ID allows an in-progress attempt to resume when the same browser reconnects.
 
 Student devices send answer-progress heartbeats every 30 seconds. The teacher tracking page refreshes every 30 seconds. Final answers are graded by the server, not by student JavaScript. Once the configured number of attempts has been registered and all those attempts have submitted (including server-timed-out attempts), the session is marked complete and automatic tracking stops.
 

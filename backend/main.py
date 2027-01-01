@@ -133,7 +133,16 @@ def _init_db() -> None:
                 percentage REAL,
                 auto_submitted INTEGER NOT NULL DEFAULT 0,
                 submitted_at REAL,
+                student_code_hash TEXT,
                 UNIQUE (exam_id, client_id_hash)
+            );
+
+            CREATE TABLE IF NOT EXISTS student_codes (
+                exam_id TEXT NOT NULL REFERENCES exams(exam_id) ON DELETE CASCADE,
+                code_hash TEXT NOT NULL,
+                redeemed_attempt_id TEXT,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (exam_id, code_hash)
             );
 
             CREATE INDEX IF NOT EXISTS idx_attempts_exam_id ON attempts(exam_id);
@@ -143,6 +152,10 @@ def _init_db() -> None:
 
 
 _init_db()
+with _db() as conn:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+    if "student_code_hash" not in columns:
+        conn.execute("ALTER TABLE attempts ADD COLUMN student_code_hash TEXT")
 
 
 class QuestionInput(BaseModel):
@@ -172,6 +185,7 @@ class ParseRequest(BaseModel):
 class StartAttemptRequest(BaseModel):
     student_name: str = Field(..., min_length=1, max_length=100)
     client_id: str = Field(..., min_length=16, max_length=128)
+    access_code: str = Field(..., min_length=8, max_length=32)
 
 
 class HeartbeatRequest(BaseModel):
@@ -192,6 +206,7 @@ class ExamResponse(BaseModel):
     max_students: int
     teacher_token: str
     created_at: float
+    student_codes: List[str]
 
 
 app = FastAPI(
@@ -502,6 +517,10 @@ async def create_exam(exam: ExamCreate):
     exam_id = "exam_" + secrets.token_hex(6)
     teacher_token = secrets.token_urlsafe(32)
     created_at = time.time()
+    student_codes = [
+        "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(10))
+        for _ in range(exam.max_students)
+    ]
     with _db() as conn:
         conn.execute(
             """
@@ -535,6 +554,10 @@ async def create_exam(exam: ExamCreate):
                     question.correct_answer.strip(),
                 ),
             )
+        conn.executemany(
+            "INSERT INTO student_codes (exam_id, code_hash, created_at) VALUES (?, ?, ?)",
+            [(exam_id, _hash(code), created_at) for code in student_codes],
+        )
 
     return ExamResponse(
         exam_id=exam_id,
@@ -543,6 +566,7 @@ async def create_exam(exam: ExamCreate):
         max_students=exam.max_students,
         teacher_token=teacher_token,
         created_at=created_at,
+        student_codes=student_codes,
     )
 
 
@@ -556,6 +580,7 @@ async def get_student_exam(exam_id: str):
 async def start_student_attempt(exam_id: str, payload: StartAttemptRequest):
     now = time.time()
     client_hash = _hash(payload.client_id)
+    code_hash = _hash(payload.access_code.strip().upper())
     with _db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         exam = conn.execute("SELECT * FROM exams WHERE exam_id = ?", (exam_id,)).fetchone()
@@ -567,6 +592,8 @@ async def start_student_attempt(exam_id: str, payload: StartAttemptRequest):
             (exam_id, client_hash),
         ).fetchone()
         if existing is not None:
+            if existing["student_code_hash"] != code_hash:
+                raise HTTPException(status_code=403, detail="This browser is already registered with a different student code.")
             if existing["status"] == "submitted":
                 raise HTTPException(status_code=409, detail="This browser has already submitted this exam.")
             try:
@@ -588,6 +615,14 @@ async def start_student_attempt(exam_id: str, payload: StartAttemptRequest):
 
         if exam["status"] != "open":
             raise HTTPException(status_code=410, detail="This exam session is closed.")
+        student_code = conn.execute(
+            "SELECT redeemed_attempt_id FROM student_codes WHERE exam_id = ? AND code_hash = ?",
+            (exam_id, code_hash),
+        ).fetchone()
+        if student_code is None:
+            raise HTTPException(status_code=403, detail="Invalid student access code.")
+        if student_code["redeemed_attempt_id"] is not None:
+            raise HTTPException(status_code=409, detail="This student access code has already been used.")
         attempts_started = conn.execute(
             "SELECT COUNT(*) FROM attempts WHERE exam_id = ?",
             (exam_id,),
@@ -603,8 +638,8 @@ async def start_student_attempt(exam_id: str, payload: StartAttemptRequest):
         conn.execute(
             """
             INSERT INTO attempts
-                (attempt_id, exam_id, student_name, client_id_hash, status, started_at, expires_at, last_seen_at)
-            VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+                (attempt_id, exam_id, student_name, client_id_hash, status, started_at, expires_at, last_seen_at, student_code_hash)
+            VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)
             """,
             (
                 attempt_id,
@@ -614,7 +649,12 @@ async def start_student_attempt(exam_id: str, payload: StartAttemptRequest):
                 now,
                 expires_at,
                 now,
+                code_hash,
             ),
+        )
+        conn.execute(
+            "UPDATE student_codes SET redeemed_attempt_id = ? WHERE exam_id = ? AND code_hash = ?",
+            (attempt_id, exam_id, code_hash),
         )
 
     return {
