@@ -471,6 +471,109 @@ async function tenantRole(tenantId: string, userId: string, env: Env): Promise<s
 
 
 
+
+
+async function ensureInstitutionAdmin(tenantId: string, userId: string, env: Env): Promise<boolean> {
+  const role = await tenantRole(tenantId, userId, env);
+  if (role !== "owner" && role !== "institution_admin") return false;
+  const tenant = await env.DB.prepare(
+    "SELECT tenant_type FROM tenants WHERE tenant_id = ?",
+  ).bind(tenantId).first<{ tenant_type: string }>();
+  return tenant?.tenant_type === "institution";
+}
+
+async function createInvitation(request: Request, tenantId: string, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  if (!await ensureInstitutionAdmin(tenantId, userId, env)) return json({ error: "Institution administrator access required." }, 403);
+  let body: { expiresInDays?: number; intendedEmail?: string };
+  try { body = await request.json() as { expiresInDays?: number; intendedEmail?: string }; }
+  catch { return json({ error: "Invalid request body." }, 400); }
+  const days = body.expiresInDays ?? 7;
+  if (!Number.isInteger(days) || days < 1 || days > 30) return json({ error: "Invitation expiry must be between 1 and 30 days." }, 400);
+  const email = body.intendedEmail?.trim().toLowerCase() || null;
+  if (email && (email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+    return json({ error: "Invalid invitation email address." }, 400);
+  }
+  const code = randomToken(24);
+  const now = Math.floor(Date.now() / 1000);
+  const invitationId = crypto.randomUUID();
+  await env.DB.prepare(
+    "INSERT INTO invitations (invitation_id, tenant_id, code_hash, intended_role, created_by_user_id, intended_email, expires_at, created_at) VALUES (?, ?, ?, 'teacher', ?, ?, ?, ?)",
+  ).bind(invitationId, tenantId, await sha256(code), userId, email, now + days * 86400, now).run();
+  await env.DB.prepare(
+    "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'invitation.created', ?, ?)",
+  ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ invitation_id: invitationId, intended_role: "teacher" }), now).run();
+  return json({ invitation: { id: invitationId, code, role: "teacher", intendedEmail: email, expiresAt: now + days * 86400 } }, 201);
+}
+
+async function listInvitations(request: Request, tenantId: string, env: Env): Promise<Response> {
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  if (!await ensureInstitutionAdmin(tenantId, userId, env)) return json({ error: "Institution administrator access required." }, 403);
+  const result = await env.DB.prepare(
+    "SELECT invitation_id, intended_role, intended_email, expires_at, redeemed_at, revoked_at, created_at FROM invitations WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200",
+  ).bind(tenantId).all<{
+    invitation_id: string; intended_role: string; intended_email: string | null;
+    expires_at: number; redeemed_at: number | null; revoked_at: number | null; created_at: number;
+  }>();
+  const now = Math.floor(Date.now() / 1000);
+  return json({
+    invitations: (result.results || []).map((item) => ({
+      id: item.invitation_id,
+      role: item.intended_role,
+      intendedEmail: item.intended_email,
+      expiresAt: item.expires_at,
+      createdAt: item.created_at,
+      status: item.revoked_at ? "revoked" : item.redeemed_at ? "redeemed" : item.expires_at <= now ? "expired" : "pending",
+    })),
+  });
+}
+
+async function revokeInvitation(request: Request, tenantId: string, invitationId: string, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  if (!await ensureInstitutionAdmin(tenantId, userId, env)) return json({ error: "Institution administrator access required." }, 403);
+  const now = Math.floor(Date.now() / 1000);
+  const result = await env.DB.prepare(
+    "UPDATE invitations SET revoked_at = ? WHERE invitation_id = ? AND tenant_id = ? AND redeemed_at IS NULL AND revoked_at IS NULL RETURNING invitation_id",
+  ).bind(now, invitationId, tenantId).first<{ invitation_id: string }>();
+  if (!result) return json({ error: "Invitation not found or no longer revocable." }, 404);
+  await env.DB.prepare(
+    "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'invitation.revoked', ?, ?)",
+  ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ invitation_id: invitationId }), now).run();
+  return json({ revoked: true });
+}
+
+async function redeemInvitation(request: Request, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  let body: { code?: string };
+  try { body = await request.json() as { code?: string }; }
+  catch { return json({ error: "Invalid request body." }, 400); }
+  const code = (body.code || "").trim();
+  if (!/^[A-Za-z0-9_-]{32}$/.test(code)) return json({ error: "Invalid or expired invitation code." }, 400);
+  const now = Math.floor(Date.now() / 1000);
+  const codeHash = await sha256(code);
+  const statements = await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE invitations SET redeemed_by_user_id = ?, redeemed_at = ? WHERE code_hash = ? AND redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND EXISTS (SELECT 1 FROM tenants t WHERE t.tenant_id = invitations.tenant_id AND t.tenant_type = 'institution') AND (intended_email IS NULL OR lower(intended_email) = (SELECT lower(email) FROM users WHERE user_id = ?)) RETURNING tenant_id, intended_role",
+    ).bind(userId, now, codeHash, now, userId),
+    env.DB.prepare(
+      "INSERT INTO tenant_memberships (tenant_id, user_id, role, status, joined_at, updated_at) SELECT tenant_id, ?, intended_role, 'active', ?, ? FROM invitations WHERE code_hash = ? AND redeemed_by_user_id = ? AND redeemed_at = ? RETURNING tenant_id, role",
+    ).bind(userId, now, now, codeHash, userId, now),
+  ]);
+  const membership = statements[1]?.results?.[0] as { tenant_id: string; role: string } | undefined;
+  if (!membership) return json({ error: "Invalid, expired, revoked, or already-used invitation code." }, 409);
+  await env.DB.prepare(
+    "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'invitation.redeemed', ?, ?)",
+  ).bind(crypto.randomUUID(), membership.tenant_id, userId, JSON.stringify({ role: membership.role }), now).run();
+  return json({ joined: true, workspaceId: membership.tenant_id, role: membership.role }, 201);
+}
+
 async function listTenantWorkspaces(request: Request, env: Env): Promise<Response> {
   const userId = await authenticatedUserId(request, env);
   if (!userId) return json({ error: "Authentication required." }, 401);
@@ -739,6 +842,25 @@ export default {
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       return withCors(await logout(request, env), origin, env);
+    }
+
+    const tenantInvitationMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/invitations$/i);
+    if (tenantInvitationMatch && request.method === "POST") {
+      try { return withCors(await createInvitation(request, tenantInvitationMatch[1], env), origin, env); }
+      catch { return json({ error: "Unable to create invitation." }, 503); }
+    }
+    if (tenantInvitationMatch && request.method === "GET") {
+      try { return withCors(await listInvitations(request, tenantInvitationMatch[1], env), origin, env); }
+      catch { return json({ error: "Unable to list invitations." }, 503); }
+    }
+    const revokeMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/invitations\/([0-9a-f-]{36})\/revoke$/i);
+    if (revokeMatch && request.method === "POST") {
+      try { return withCors(await revokeInvitation(request, revokeMatch[1], revokeMatch[2], env), origin, env); }
+      catch { return json({ error: "Unable to revoke invitation." }, 503); }
+    }
+    if (url.pathname === "/api/invitations/redeem" && request.method === "POST") {
+      try { return withCors(await redeemInvitation(request, env), origin, env); }
+      catch { return json({ error: "Unable to redeem invitation." }, 503); }
     }
 
     if (url.pathname === "/api/tenants" && request.method === "GET") {
