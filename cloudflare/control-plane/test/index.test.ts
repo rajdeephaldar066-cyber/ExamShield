@@ -302,6 +302,10 @@ describe("ExamShield BYOC control plane", () => {
     expect(callback.headers.get("location")).toBe("https://examshield.example/teacher/dashboard");
 
     const setCookies = callback.headers.get("set-cookie") || "";
+    expect(setCookies).toContain("HttpOnly");
+    expect(setCookies).toContain("Secure");
+    expect(setCookies).toContain("SameSite=Lax");
+    expect(setCookies).toContain("Max-Age=604800");
     const sessionMatch = setCookies.match(/__Host-examshield_session=([^;,]+)/);
     expect(sessionMatch).toBeTruthy();
     const sessionToken = sessionMatch![1];
