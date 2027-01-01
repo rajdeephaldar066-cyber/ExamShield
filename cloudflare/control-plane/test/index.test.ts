@@ -25,6 +25,8 @@ function makeDatabase() {
   const states = new Map<string, StateRow>();
   const users = new Map<string, UserRow>();
   const sessions = new Map<string, SessionRow>();
+  const memberships = new Map<string, string>();
+  const cloudflareStates = new Map<string, { user_id: string; tenant_id: string; verifier_ciphertext: string; expires_at: number }>();
 
   const DB = {
     prepare(sql: string) {
@@ -36,6 +38,16 @@ function makeDatabase() {
         },
         async first<T>() {
           if (sql.includes("SELECT 1 AS ok")) return { ok: 1 } as T;
+          if (sql.includes("SELECT user_id FROM app_sessions")) {
+            const [hash, now] = values as [string, number];
+            const session = sessions.get(hash);
+            return session && session.expires_at > now ? { user_id: session.user_id } as T : null;
+          }
+          if (sql.includes("SELECT role FROM tenant_memberships")) {
+            const [tenantId, userId] = values as [string, string];
+            const role = memberships.get(tenantId + ":" + userId);
+            return role ? { role } as T : null;
+          }
           if (sql.includes("DELETE FROM google_oauth_states") && sql.includes("RETURNING")) {
             const [stateHash, bindingHash, verifierHash, now] = values as [string, string, string, number];
             const row = states.get(stateHash);
@@ -66,7 +78,11 @@ function makeDatabase() {
           return null;
         },
         async run() {
-          if (sql.includes("INSERT INTO google_oauth_states")) {
+          if (sql.includes("INSERT INTO oauth_states")) {
+            const [stateHash, userId, tenantId, verifierCiphertext, , expiresAt] =
+              values as [string, string, string, string, string, number, number];
+            cloudflareStates.set(stateHash, { user_id: userId, tenant_id: tenantId, verifier_ciphertext: verifierCiphertext, expires_at: expiresAt });
+          } else if (sql.includes("INSERT INTO google_oauth_states")) {
             const [stateHash, bindingHash, nonceHash, returnPath, expiresAt, , verifierHash] = values as [string, string, string, string, number, number, string];
             states.set(stateHash, {
               nonce_hash: nonceHash,
@@ -92,6 +108,8 @@ function makeDatabase() {
     states,
     users,
     sessions,
+    memberships,
+    cloudflareStates,
   };
   return DB;
 }
@@ -357,6 +375,60 @@ describe("ExamShield BYOC control plane", () => {
       env,
     );
     expect(response.status).toBe(403);
+  });
+
+
+  it("starts Cloudflare OAuth only for an authenticated workspace owner and encrypts the PKCE verifier", async () => {
+    const key = base64Url(new Uint8Array(32).fill(7));
+    const env = makeEnv({
+      CLOUDFLARE_OAUTH_CLIENT_ID: "cf-client-id",
+      CLOUDFLARE_OAUTH_CLIENT_SECRET: "cf-client-secret",
+      CLOUDFLARE_OAUTH_REDIRECT_URI: "https://examshield.example/api/cloudflare/oauth/callback",
+      CLOUDFLARE_OAUTH_SCOPES: "account.read workers-platform.write",
+      CLOUDFLARE_TOKEN_ENCRYPTION_KEY: key,
+    });
+    const db = env.DB as ReturnType<typeof makeDatabase>;
+    const sessionToken = "test-session-token";
+    db.sessions.set(await digest(sessionToken), { user_id: "user-1", expires_at: Math.floor(Date.now() / 1000) + 3600 });
+    db.memberships.set("tenant-12345678-1234-1234-1234-123456789abc:user-1", "owner");
+
+    const response = await app.fetch(
+      new Request("https://control.example/api/cloudflare/oauth/start", {
+        method: "POST",
+        headers: {
+          Origin: "https://examshield.example",
+          Cookie: "__Host-examshield_session=" + sessionToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ tenantId: "tenant-12345678-1234-1234-1234-123456789abc" }),
+      }),
+      env,
+    );
+    expect(response.status).toBe(302);
+    const authorization = new URL(response.headers.get("location")!);
+    expect(authorization.origin).toBe("https://dash.cloudflare.com");
+    expect(authorization.pathname).toBe("/oauth2/auth");
+    expect(authorization.searchParams.get("client_id")).toBe("cf-client-id");
+    expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authorization.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(db.cloudflareStates.size).toBe(1);
+    const stored = [...db.cloudflareStates.values()][0];
+    expect(stored.verifier_ciphertext).not.toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(stored.user_id).toBe("user-1");
+    expect(stored.tenant_id).toBe("tenant-12345678-1234-1234-1234-123456789abc");
+  });
+
+  it("does not start Cloudflare OAuth without a valid encryption key and client configuration", async () => {
+    const env = makeEnv();
+    const response = await app.fetch(
+      new Request("https://control.example/api/cloudflare/oauth/start", {
+        method: "POST",
+        headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+        body: JSON.stringify({ tenantId: "tenant-12345678-1234-1234-1234-123456789abc" }),
+      }),
+      env,
+    );
+    expect(response.status).toBe(503);
   });
 
   it("does not serve unimplemented routes as successful responses", async () => {
