@@ -8,9 +8,9 @@ enabled = true
 [[d1_databases]]
 binding = "DB"
 database_name = "examshield-db"
-database_id = "REPLACE_AFTER_CLOUDFLARE_SETUP"
+database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "../migrations"
 
 [vars]
-APP_ORIGIN = "https://examshield.pages.dev"
-GOOGLE_CLIENT_ID = "SET_DURING_DEPLOYMENT"
+APP_ORIGIN = "http://localhost:8787"
+GOOGLE_CLIENT_ID = ""
