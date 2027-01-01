@@ -1,45 +1,77 @@
-# ExamShield — Cheat-Proof Exam Interface
+# ExamShield
 
-A cross-platform web-based examination platform (Android, Windows, Linux browsers) with two separate instances:
+ExamShield is a browser-based exam interface with a temporary, teacher-hosted session server.
 
-1. **Teacher Studio (`/`)**: Upload a `.pdf`, `.txt`, `.md`, or `.zip` file (or paste text), parse questions with Gemini AI using the permanently stored backend API key, review/edit questions, and publish a shareable student link.
-2. **Student Exam Instance (`/exam?id=<exam_id>`)**: Isolated, locked-down exam interface with fullscreen enforcement, tab-switch/focus violation logging, copy/paste/right-click blocking, server-synced countdown timer, and server-side grading (correct answers are never exposed to the client).
+## Architecture
 
-## Structure
-- `backend/` — FastAPI backend (`main.py`, `services/ai_parser.py`, `services/doc_extractor.py`)
-- `frontend/` — Next.js static-exportable web app (`output: "export"` ready for GitHub Pages)
-- `docs/PROMPTS.md` — Prompt engineering guidelines
+- **Teacher Studio (/) **: creates and reviews questions, then publishes an exam to the teacher's temporary server.
+- **Student Exam (/exam/)**: fetches questions from that server. Correct answers are not sent to student browsers.
+- **Teacher Tracking (/tracking/)**: a private dashboard showing names, progress, submissions, scores, correct/wrong answers, percentages and violations.
 
-## 1. Backend Setup & One-Time API Key
-```bash
+GitHub Pages hosts only the static frontend. It is not a backend and cannot receive or store student attempts. During a live session, the teacher's computer runs the FastAPI backend and stores session data in a local SQLite database.
+
+## Run the teacher server
+
+On the teacher's computer:
+
+~~~bash
 cd backend
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
-```
+uvicorn main:app --host 0.0.0.0 --port 8000
+~~~
 
-Set your Gemini API key **once** (saved permanently to `backend/.env`, gitignored):
-- Either from the Teacher Studio UI (**Set API Key (One-Time)** button), OR
-- Via curl:
-  ```bash
-  curl -X POST http://localhost:8000/api/v1/config/set-api-key \
-    -H "Content-Type: application/json" \
-    -d '{"api_key": "YOUR_GEMINI_API_KEY"}'
-  ```
-- Or create `backend/.env` manually with `GEMINI_API_KEY=YOUR_GEMINI_API_KEY`.
+The server creates the SQLite database at backend/examshield.sqlite3 automatically. Keep this computer powered on and connected for the entire exam.
 
-## 2. Frontend Setup & Development
-```bash
+### Make the teacher server reachable over HTTPS
+
+Because the student website is hosted over HTTPS, browsers require the API to use HTTPS too. For remote students, expose the local service through a secure tunnel. For example, with Cloudflare Tunnel installed:
+
+~~~bash
+cloudflared tunnel --url http://localhost:8000
+~~~
+
+Cloudflare Tunnel prints a temporary HTTPS address. Paste that exact address into **Teacher Server HTTPS URL** in the Teacher Studio. The address is session-specific; create a new one when needed. Keep the tunnel running alongside FastAPI.
+
+Do not enter http://localhost:8000 into the public GitHub Pages site. On a student's device, localhost means that student's own device, not the teacher's computer.
+
+## Publish and run an exam
+
+1. Start FastAPI on the teacher's computer.
+2. Start the secure tunnel and copy its HTTPS address.
+3. Open the ExamShield Teacher Studio and enter the tunnel address.
+4. Set **Maximum Student Attempts** to the number of students expected to sit the exam.
+5. Publish the exam. The Teacher Studio displays one unique access code per configured student. Distribute one code to each student individually; do not post the full code list publicly.
+6. Share only the **Student exam link** with students. Each student enters their name and assigned access code before starting.
+7. Keep the **Teacher tracking page** private. It contains a bearer token that grants access to the session results.
+8. Keep the teacher computer, FastAPI process and tunnel online until the session is complete.
+
+The server enforces the maximum number of registered attempts and validates a unique, single-use student access code for each attempt. Codes are stored as hashes on the teacher server. A redeemed code is bound to its registered browser attempt and cannot be reused on another device. The browser-generated client ID allows an in-progress attempt to resume when the same browser reconnects.
+
+Student devices send answer-progress heartbeats every 30 seconds. The teacher tracking page refreshes every 30 seconds. Final answers are graded by the server, not by student JavaScript. Once the configured number of attempts has been registered and all those attempts have submitted (including server-timed-out attempts), the session is marked complete and automatic tracking stops.
+
+Set the student limit to the actual number of expected students. If fewer attempts are registered than the limit, the tracking page remains live because the server cannot know whether more students are still expected.
+
+## Data and security notes
+
+- Student names, heartbeat answer snapshots and final results are stored in the teacher computer's SQLite database.
+- Keep the teacher tracking link private and protect the teacher computer. Delete the SQLite database after preserving any records you need.
+- The attempt cap limits registered browser attempts; it cannot prove a real-world identity. A student using a different device or clearing browser storage can appear as a new browser. Strict roster enforcement would require a separate one-time student-code feature.
+- Browser lockdown controls are deterrents, not a guarantee against a technically capable or determined student.
+- Do not use this demonstration for confidential or sensitive student data.
+
+## Frontend development
+
+~~~bash
 cd frontend
 npm install
 npm run dev
-```
-- Teacher Studio: `http://localhost:3000/`
-- Student Exam: `http://localhost:3000/exam?id=<exam_id>`
+~~~
 
-## 3. Static Build for GitHub Pages
-Set `NEXT_PUBLIC_API_URL` to your deployed backend URL when building:
-```bash
+The static frontend can also be built for GitHub Pages:
+
+~~~bash
 cd frontend
-NEXT_PUBLIC_API_URL=https://your-backend-url.example.com npm run build
-```
-The static site is emitted to `frontend/out/`.
+npm run build
+~~~

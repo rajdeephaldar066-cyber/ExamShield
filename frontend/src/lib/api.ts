@@ -1,7 +1,3 @@
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") ||
-  "http://localhost:8000";
-
 export type QuestionType = "multiple_choice" | "text";
 
 export interface TeacherQuestion {
@@ -20,10 +16,12 @@ export interface ExamDraft {
 
 export interface PublishedExamResponse {
   exam_id: string;
+  title: string;
   status: string;
-  message: string;
-  share_path?: string;
-  exam_data?: ExamDraft;
+  max_students: number;
+  teacher_token: string;
+  created_at: number;
+  student_codes: string[];
 }
 
 export interface StudentQuestion {
@@ -37,8 +35,12 @@ export interface StudentExamData {
   exam_id: string;
   title: string;
   time_limit_minutes: number;
-  questions: StudentQuestion[];
   question_count: number;
+  max_students: number;
+  attempts_started: number;
+  accepting_attempts: boolean;
+  status: "open" | "completed" | string;
+  questions: StudentQuestion[];
 }
 
 export interface AttemptStartResponse {
@@ -47,24 +49,77 @@ export interface AttemptStartResponse {
   started_at: number;
   expires_at: number;
   time_limit_minutes: number;
+  status: "active" | string;
+  resumed: boolean;
+  student_name?: string;
+  answers?: Record<string, string>;
+  violations?: number;
 }
 
 export interface SubmissionResult {
   attempt_id: string;
-  exam_id: string;
   student_name: string;
-  score: number;
-  total_gradable: number;
-  percentage: number;
+  status: "active" | "submitted" | string;
+  started_at: number;
+  expires_at: number;
+  last_seen_at: number;
+  questions_attempted: number;
+  correct_answers: number | null;
+  wrong_answers: number | null;
+  score: number | null;
+  total_gradable: number | null;
+  percentage: number | null;
   violations: number;
   auto_submitted: boolean;
-  submitted_at: number;
-  message?: string;
+  submitted_at: number | null;
+}
+
+export interface ExamResults {
+  exam_id: string;
+  title: string;
+  status: string;
+  max_students: number;
+  attempts_started: number;
+  attempts_submitted: number;
+  attempts_active: number;
+  tracking_active: boolean;
+  submissions: SubmissionResult[];
+  updated_at: number;
+}
+
+export function normalizeApiBaseUrl(value: string): string {
+  const cleaned = value.trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    throw new Error("Enter the teacher server's HTTPS address.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error("The teacher server address must be a complete URL, including https://.");
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("The teacher server address must use HTTP or HTTPS.");
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    parsed.protocol !== "https:"
+  ) {
+    throw new Error(
+      "The ExamShield website is HTTPS, so the teacher server must also have an HTTPS address. Use the secure tunnel URL."
+    );
+  }
+
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
+    let detail = "Request failed (" + res.status + ")";
     try {
       const data = await res.json();
       if (data?.detail) {
@@ -74,121 +129,122 @@ async function handleResponse<T>(res: Response): Promise<T> {
             : JSON.stringify(data.detail);
       }
     } catch {
-      // ignore non-JSON error body
+      // Ignore non-JSON error bodies.
     }
     throw new Error(detail);
   }
   return res.json() as Promise<T>;
 }
 
-export async function getConfigStatus(): Promise<{
-  api_key_configured: boolean;
-  env_file_exists: boolean;
-}> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/config/status`);
-  return handleResponse(res);
-}
-
-export async function setBackendApiKey(apiKey: string): Promise<{
+export async function checkTeacherServer(apiBaseUrl: string): Promise<{
   status: string;
-  api_key_configured: boolean;
-  message: string;
+  service: string;
+  active_attempts: number;
 }> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/config/set-api-key`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ api_key: apiKey }),
-  });
-  return handleResponse(res);
-}
-
-export async function parseExamFile(
-  file: File,
-  timeLimitMinutes: number
-): Promise<ExamDraft> {
-  const formData = new FormData();
-  formData.append("file", file);
-  formData.append("time_limit_minutes", String(timeLimitMinutes));
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/parse-file`, {
-    method: "POST",
-    body: formData,
-  });
-  return handleResponse(res);
-}
-
-export async function parseExamText(rawText: string): Promise<ExamDraft> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/parse`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ raw_text: rawText }),
-  });
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(base + "/health", { cache: "no-store" });
   return handleResponse(res);
 }
 
 export async function publishExam(
-  draft: ExamDraft
+  draft: ExamDraft,
+  maxStudents: number,
+  apiBaseUrl: string
 ): Promise<PublishedExamResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/create`, {
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(base + "/api/v1/exam/create", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(draft),
+    body: JSON.stringify({ ...draft, max_students: maxStudents }),
   });
   return handleResponse(res);
 }
 
-export async function getExamResults(examId: string): Promise<{
-  exam_id: string;
-  title: string;
-  submissions: SubmissionResult[];
-}> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/${examId}/results`);
-  return handleResponse(res);
-}
-
-export async function getStudentExam(examId: string): Promise<StudentExamData> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/${examId}`);
+export async function getStudentExam(
+  examId: string,
+  apiBaseUrl: string
+): Promise<StudentExamData> {
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(base + "/api/v1/exam/" + encodeURIComponent(examId), {
+    cache: "no-store",
+  });
   return handleResponse(res);
 }
 
 export async function startStudentAttempt(
   examId: string,
-  studentName: string
+  studentName: string,
+  clientId: string,
+  accessCode: string,
+  apiBaseUrl: string
 ): Promise<AttemptStartResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/${examId}/start`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ student_name: studentName }),
-  });
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(
+    base + "/api/v1/exam/" + encodeURIComponent(examId) + "/start",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ student_name: studentName, client_id: clientId, access_code: accessCode }),
+    }
+  );
   return handleResponse(res);
 }
 
-export async function logViolation(
+export async function sendStudentHeartbeat(
   examId: string,
   attemptId: string,
-  reason: string
-): Promise<{ status: string; total_violations: number }> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/${examId}/violation`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ attempt_id: attemptId, reason }),
-  });
+  answers: Record<string, string>,
+  violations: number,
+  apiBaseUrl: string
+): Promise<{ status: string; last_seen_at?: number; result?: SubmissionResult }> {
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(
+    base + "/api/v1/exam/" + encodeURIComponent(examId) +
+      "/attempt/" + encodeURIComponent(attemptId) + "/heartbeat",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ answers, violations }),
+    }
+  );
   return handleResponse(res);
 }
 
 export async function submitStudentExam(
   examId: string,
+  attemptId: string,
   payload: {
-    attempt_id: string | null;
-    student_name: string;
     answers: Record<string, string>;
     violations: number;
     auto_submitted: boolean;
-  }
+  },
+  apiBaseUrl: string
 ): Promise<SubmissionResult> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/exam/${examId}/submit`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(
+    base + "/api/v1/exam/" + encodeURIComponent(examId) +
+      "/attempt/" + encodeURIComponent(attemptId) + "/submit",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  return handleResponse(res);
+}
+
+export async function getExamResults(
+  examId: string,
+  teacherToken: string,
+  apiBaseUrl: string
+): Promise<ExamResults> {
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const res = await fetch(
+    base + "/api/v1/exam/" + encodeURIComponent(examId) + "/results",
+    {
+      cache: "no-store",
+      headers: { Authorization: "Bearer " + teacherToken },
+    }
+  );
   return handleResponse(res);
 }

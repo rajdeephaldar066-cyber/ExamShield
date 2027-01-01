@@ -8,14 +8,6 @@ export interface ExamQuestion {
   correct_answer: string;
 }
 
-export interface ExamBundle {
-  exam_id: string;
-  title: string;
-  time_limit_minutes: number;
-  questions: ExamQuestion[];
-  created_at: number;
-}
-
 export interface ExamDraft {
   title: string;
   time_limit_minutes: number;
@@ -37,63 +29,6 @@ export function saveTeacherApiKey(key: string): void {
 export function clearTeacherApiKey(): void {
   if (typeof window === "undefined") return;
   window.localStorage.removeItem(API_KEY_STORAGE);
-}
-
-// --- URL-safe Base64 encoding/decoding for UTF-8 Exam Bundles ---
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64UrlToBytes(b64url: string): Uint8Array {
-  let b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
-  while (b64.length % 4) b64 += "=";
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-export function generateExamId(): string {
-  const arr = new Uint8Array(4);
-  crypto.getRandomValues(arr);
-  return (
-    "exam_" +
-    Array.from(arr)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("")
-  );
-}
-
-export function encodeExamBundle(bundle: ExamBundle): string {
-  const json = JSON.stringify(bundle);
-  const bytes = new TextEncoder().encode(json);
-  return bytesToBase64Url(bytes);
-}
-
-export function decodeExamBundle(encoded: string): ExamBundle {
-  const bytes = base64UrlToBytes(encoded);
-  const json = new TextDecoder().decode(bytes);
-  const data = JSON.parse(json) as ExamBundle;
-  if (!data || !data.title || !Array.isArray(data.questions)) {
-    throw new Error("Invalid exam link data.");
-  }
-  return data;
-}
-
-export function buildStudentShareUrl(bundle: ExamBundle): string {
-  const encoded = encodeExamBundle(bundle);
-  if (typeof window === "undefined") {
-    return `/exam#bundle=${encoded}`;
-  }
-  const base = window.location.href.split("#")[0].split("?")[0];
-  const normalizedBase = base.endsWith("/") ? base : `${base}/`;
-  return `${normalizedBase}exam/#bundle=${encoded}`;
 }
 
 // --- Direct Browser-to-Gemini Parsing (supports PDF, TXT, MD, pasted text) ---
