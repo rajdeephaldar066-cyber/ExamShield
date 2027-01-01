@@ -60,7 +60,7 @@ ExamShield uses Cloudflare OAuth as the supported authorization mechanism. The a
 
 ## Implementation status
 
-This is the planned onboarding contract, not a claim that the complete onboarding flow is live. The control plane contains server-side Google OIDC/session endpoints and the first Cloudflare OAuth account-linking endpoints; see [Google authentication and control-plane sessions](GOOGLE_AUTHENTICATION.md) and [Cloudflare OAuth implementation](CLOUDFLARE_OAUTH_IMPLEMENTATION.md). Workspace creation, frontend sign-in/account selection, invitation redemption, token refresh/revocation lifecycle, provisioning and tenant UI still need implementation and testing. No real Google or Cloudflare credentials have been configured and no live OAuth login has been performed.
+This is the planned onboarding contract, not a claim that the complete onboarding flow is live. The control plane contains server-side Google OIDC/session endpoints and the first Cloudflare OAuth account-linking endpoints; see [Google authentication and control-plane sessions](GOOGLE_AUTHENTICATION.md) and [Cloudflare OAuth implementation](CLOUDFLARE_OAUTH_IMPLEMENTATION.md). Frontend sign-in/workspace/account-selection UI, invitation redemption, token refresh/revocation lifecycle, provisioning and tenant UI still need implementation and testing. Initial authenticated `GET/POST /api/tenants` workspace APIs are available in the control plane. No real Google or Cloudflare credentials have been configured and no live OAuth login has been performed.
 
 ## Official Cloudflare references
 
