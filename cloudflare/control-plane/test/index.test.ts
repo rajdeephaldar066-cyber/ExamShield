@@ -378,6 +378,37 @@ describe("ExamShield BYOC control plane", () => {
   });
 
 
+
+  it("requires an authenticated session before listing or creating workspaces", async () => {
+    const env = makeEnv();
+    const list = await app.fetch(new Request("https://control.example/api/tenants"), env);
+    expect(list.status).toBe(401);
+    const create = await app.fetch(new Request("https://control.example/api/tenants", {
+      method: "POST",
+      headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+      body: JSON.stringify({ type: "personal" }),
+    }), env);
+    expect(create.status).toBe(401);
+  });
+
+  it("rejects unsupported workspace types before any database mutation", async () => {
+    const env = makeEnv();
+    const db = env.DB as ReturnType<typeof makeDatabase>;
+    const sessionToken = "workspace-test-session";
+    db.sessions.set(await digest(sessionToken), { user_id: "user-1", expires_at: Math.floor(Date.now() / 1000) + 3600 });
+    const response = await app.fetch(new Request("https://control.example/api/tenants", {
+      method: "POST",
+      headers: {
+        Origin: "https://examshield.example",
+        Cookie: "__Host-examshield_session=" + sessionToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ type: "school", name: "Invalid workspace" }),
+    }), env);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "Workspace type must be personal or institution." });
+  });
+
   it("starts Cloudflare OAuth only for an authenticated workspace owner and encrypts the PKCE verifier", async () => {
     const key = base64Url(new Uint8Array(32).fill(7));
     const env = makeEnv({
