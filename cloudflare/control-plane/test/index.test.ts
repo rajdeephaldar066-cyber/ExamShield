@@ -27,6 +27,8 @@ function makeDatabase() {
   const sessions = new Map<string, SessionRow>();
   const memberships = new Map<string, string>();
   const cloudflareStates = new Map<string, { user_id: string; tenant_id: string; verifier_ciphertext: string; expires_at: number }>();
+  const tenants = new Map<string, { type: string; name: string; owner: string }>();
+  const writes: string[] = [];
 
   const DB = {
     prepare(sql: string) {
@@ -82,6 +84,18 @@ function makeDatabase() {
             const [stateHash, userId, tenantId, verifierCiphertext, , expiresAt] =
               values as [string, string, string, string, string, number, number];
             cloudflareStates.set(stateHash, { user_id: userId, tenant_id: tenantId, verifier_ciphertext: verifierCiphertext, expires_at: expiresAt });
+          } else if (sql.includes("INSERT INTO tenants")) {
+            const [tenantId, type, name, owner] = values as [string, string, string, string, number, number];
+            tenants.set(tenantId, { type, name, owner });
+            writes.push("tenant");
+          } else if (sql.includes("INSERT INTO tenant_memberships")) {
+            const [tenantId, userId, role] = values as [string, string, string, number, number];
+            memberships.set(tenantId + ":" + userId, role);
+            writes.push("membership");
+          } else if (sql.includes("INSERT INTO tenant_deployments")) {
+            writes.push("deployment");
+          } else if (sql.includes("INSERT INTO audit_events")) {
+            writes.push("audit");
           } else if (sql.includes("INSERT INTO google_oauth_states")) {
             const [stateHash, bindingHash, nonceHash, returnPath, expiresAt, , verifierHash] = values as [string, string, string, string, number, number, string];
             states.set(stateHash, {
@@ -105,11 +119,16 @@ function makeDatabase() {
       };
       return statement;
     },
+    async batch(statements: Array<{ run: () => Promise<unknown> }>) {
+      return Promise.all(statements.map((statement) => statement.run()));
+    },
     states,
     users,
     sessions,
     memberships,
     cloudflareStates,
+    tenants,
+    writes,
   };
   return DB;
 }
@@ -389,6 +408,37 @@ describe("ExamShield BYOC control plane", () => {
       body: JSON.stringify({ type: "personal" }),
     }), env);
     expect(create.status).toBe(401);
+  });
+
+
+  it("creates an institution workspace with administrator membership and deployment metadata atomically", async () => {
+    const env = makeEnv();
+    const db = env.DB as ReturnType<typeof makeDatabase>;
+    const sessionToken = "workspace-create-session";
+    db.sessions.set(await digest(sessionToken), { user_id: "admin-user", expires_at: Math.floor(Date.now() / 1000) + 3600 });
+    const response = await app.fetch(new Request("https://control.example/api/tenants", {
+      method: "POST",
+      headers: {
+        Origin: "https://examshield.example",
+        Cookie: "__Host-examshield_session=" + sessionToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ type: "institution", name: "Northstar School" }),
+    }), env);
+    expect(response.status).toBe(201);
+    const payload = await response.json() as { workspace: { id: string; role: string; status: string; provisioningStep: string } };
+    expect(payload.workspace).toMatchObject({
+      role: "institution_admin",
+      status: "provisioning",
+      provisioningStep: "pending_authorization",
+    });
+    expect(db.tenants.get(payload.workspace.id)).toEqual({
+      type: "institution",
+      name: "Northstar School",
+      owner: "admin-user",
+    });
+    expect(db.memberships.get(payload.workspace.id + ":admin-user")).toBe("institution_admin");
+    expect(db.writes).toEqual(["tenant", "membership", "deployment", "audit"]);
   });
 
   it("rejects unsupported workspace types before any database mutation", async () => {
