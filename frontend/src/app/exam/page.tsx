@@ -9,6 +9,11 @@ import React, {
 } from "react";
 import LockdownWrapper from "@/components/LockdownWrapper";
 import { ExamBundle, decodeExamBundle } from "@/lib/serverless";
+import {
+  HeartbeatPayload,
+  sendTrackerHeartbeat,
+  reportTrackerSubmission,
+} from "@/lib/tracker";
 
 const MAX_VIOLATIONS = 3;
 
@@ -70,6 +75,51 @@ function StudentExamContent() {
   const [result, setResult] = useState<LocalResult | null>(null);
 
   const submittedRef = useRef<boolean>(false);
+
+  const attemptIdRef = useRef<string>(
+    `att_${Math.random().toString(36).slice(2, 10)}_${Date.now()}`
+  );
+  const heartbeatIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  const sendHeartbeat = useCallback(
+    (status: "active" | "submitted" | "expired") => {
+      if (!bundle || stage !== "active") return;
+      const payload: HeartbeatPayload = {
+        attempt_id: attemptIdRef.current,
+        student_name: studentName.trim() || "Student",
+        status,
+        answered: Object.values(answers).filter((v) => v.trim()).length,
+        total: bundle.questions.length,
+        violations,
+        remaining_seconds: Math.max(0, Math.floor(remainingSeconds)),
+        current_question: currentIdx + 1,
+      };
+      sendTrackerHeartbeat(bundle.exam_id, payload).catch(() => {});
+    },
+    [answers, bundle, currentIdx, remainingSeconds, stage, studentName, violations]
+  );
+
+  const sendResultToTracker = useCallback(
+    (resultPayload: {
+      score: number;
+      total: number;
+      percentage: number;
+      violations: number;
+      auto_submitted: boolean;
+    }) => {
+      if (!bundle) return;
+      reportTrackerSubmission(bundle.exam_id, {
+        attempt_id: attemptIdRef.current,
+        student_name: studentName.trim() || "Student",
+        score: resultPayload.score,
+        total: resultPayload.total,
+        percentage: resultPayload.percentage,
+        violations: resultPayload.violations,
+        auto_submitted: resultPayload.auto_submitted,
+      }).catch(() => {});
+    },
+    [bundle, studentName]
+  );
 
   useEffect(() => {
     try {
@@ -156,6 +206,19 @@ function StudentExamContent() {
       setResult(finalResult);
       setStage("submitted");
 
+      sendResultToTracker({
+        score,
+        total: totalGradable,
+        percentage: finalResult.percentage,
+        violations: finalResult.violations,
+        auto_submitted: autoSubmitted,
+      });
+
+      if (heartbeatIntervalRef.current) {
+        clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
       }
@@ -164,6 +227,23 @@ function StudentExamContent() {
   );
 
   // Save progress for crash/disconnect recovery & tick countdown timer
+  useEffect(() => {
+    if (stage !== "active" || !bundle || !expiresAt) return;
+
+    // Send immediate heartbeat on exam start, then every 30 seconds
+    sendHeartbeat("active");
+    heartbeatIntervalRef.current = setInterval(() => {
+      sendHeartbeat("active");
+    }, 30000);
+
+    return () => {
+      if (heartbeatIntervalRef.current) {
+        clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+    };
+  }, [stage, bundle, expiresAt, sendHeartbeat]);
+
   useEffect(() => {
     if (stage !== "active" || !bundle || !expiresAt) return;
 

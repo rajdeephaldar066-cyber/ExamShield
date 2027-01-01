@@ -14,6 +14,7 @@ export interface ExamBundle {
   time_limit_minutes: number;
   questions: ExamQuestion[];
   created_at: number;
+  max_students?: number;
 }
 
 export interface ExamDraft {
@@ -200,7 +201,7 @@ async function callGeminiParts(
   parts: Array<Record<string, unknown>>,
   fallbackMinutes: number
 ): Promise<ExamDraft> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(
     apiKey.trim()
   )}`;
 

@@ -13,6 +13,7 @@ import {
   parseTextWithGemini,
   saveTeacherApiKey,
 } from "@/lib/serverless";
+import { isTrackerEnabled, registerTrackedExam } from "@/lib/tracker";
 
 const SAMPLE_EXAM: ExamDraft = {
   title: "Sample Science Assessment",
@@ -58,7 +59,9 @@ export default function TeacherStudioPage() {
 
   const [draft, setDraft] = useState<ExamDraft | null>(null);
   const [publishedBundle, setPublishedBundle] = useState<ExamBundle | null>(null);
+  const [maxStudents, setMaxStudents] = useState<number>(9999);
   const [shareUrl, setShareUrl] = useState<string>("");
+  const [trackerLink, setTrackerLink] = useState<string>("");
   const [copied, setCopied] = useState<boolean>(false);
 
   useEffect(() => {
@@ -93,6 +96,7 @@ export default function TeacherStudioPage() {
     setErrorMsg("");
     setStatusMsg("");
     setPublishedBundle(null);
+    setTrackerLink("");
 
     if (!apiKey) {
       setShowKeyModal(true);
@@ -129,6 +133,7 @@ export default function TeacherStudioPage() {
   const handleLoadSample = () => {
     setErrorMsg("");
     setPublishedBundle(null);
+    setTrackerLink("");
     setDraft(JSON.parse(JSON.stringify(SAMPLE_EXAM)));
     setStatusMsg(
       "Loaded sample exam. Edit questions if needed and click Generate Student Link."
@@ -231,14 +236,27 @@ export default function TeacherStudioPage() {
       time_limit_minutes: draft.time_limit_minutes,
       questions: draft.questions,
       created_at: Date.now(),
+      max_students: maxStudents,
     };
 
     const url = buildStudentShareUrl(bundle);
     setPublishedBundle(bundle);
     setShareUrl(url);
     setCopied(false);
+
+    const trackerEnabled = isTrackerEnabled();
+    if (trackerEnabled) {
+      registerTrackedExam(bundle).catch(() => {});
+    }
+    setTrackerLink(
+      trackerEnabled
+        ? window.location.origin + `/dashboard?id=${bundle.exam_id}`
+        : ""
+    );
     setStatusMsg(
-      "Student exam link created! It works on any phone, laptop, or tablet with zero backend server."
+      trackerEnabled
+        ? "Student exam link created! Open the Live Teacher Dashboard below to track students every 30 seconds."
+        : "Student exam link created! It works on any phone, laptop, or tablet with zero backend server."
     );
   };
 
@@ -285,21 +303,6 @@ export default function TeacherStudioPage() {
       </header>
 
       <main className="mx-auto max-w-5xl space-y-6 px-4 py-8 sm:px-6">
-        <section
-          role="note"
-          aria-label="Private demonstration notice"
-          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
-        >
-          <p className="font-semibold">Private demonstration — not for public use</p>
-          <p className="mt-1">
-            This deployment is intended only for authorised, supervised testing.
-            It is not a public service and is not configured or supported for
-            general public use. Visitors should not expect it to work as a
-            public exam platform. Do not upload confidential or sensitive
-            student information.
-          </p>
-        </section>
-
         {errorMsg && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
             {errorMsg}
@@ -563,7 +566,19 @@ export default function TeacherStudioPage() {
               ))}
             </div>
 
-            <div className="mt-6 flex justify-end">
+            <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600">
+                  Max Students (for Live Tracker, default 9999)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={maxStudents}
+                  onChange={(e) => setMaxStudents(Math.max(1, Number(e.target.value) || 1))}
+                  className="mt-1 w-32 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
               <button
                 onClick={handlePublish}
                 className="rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
@@ -608,6 +623,30 @@ export default function TeacherStudioPage() {
                 </a>
               </div>
             </div>
+
+            {trackerLink && (
+              <div className="mt-4 rounded-xl border border-indigo-200 bg-indigo-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-indigo-900">
+                      Live Teacher Dashboard
+                    </p>
+                    <p className="text-xs text-indigo-700">
+                      Monitor every student&apos;s progress, timer, violations,
+                      and scores every 30 seconds.
+                    </p>
+                  </div>
+                  <a
+                    href={trackerLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                  >
+                    Open Live Dashboard ↗
+                  </a>
+                </div>
+              </div>
+            )}
           </section>
         )}
       </main>
