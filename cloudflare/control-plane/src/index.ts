@@ -292,6 +292,10 @@ async function completeGoogleLogin(request: Request, env: Env): Promise<Response
   const clearState = clearCookie(OIDC_STATE_COOKIE);
   const failureUrl = new URL("/login?error=google_auth_failed", env.APP_ORIGIN).toString();
 
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REDIRECT_URI || !googleConfigIsValid(env)) {
+    return redirect(failureUrl, [clearState]);
+  }
+
   if (!state || !code || !browserBinding || !codeVerifier || state.length > 2048 || code.length > 4096) {
     return redirect(failureUrl, [clearState]);
   }
