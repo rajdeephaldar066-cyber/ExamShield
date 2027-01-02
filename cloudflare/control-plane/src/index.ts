@@ -850,7 +850,7 @@ async function startCloudflareOAuth(request: Request, env: Env): Promise<Respons
     code_challenge: challenge,
     code_challenge_method: "S256",
   }).toString();
-  return redirect(authorization.toString());
+  return json({ authorizationUrl: authorization.toString() });
 }
 
 async function listCloudflareAccounts(accessToken: string): Promise<CloudflareAccount[]> {
