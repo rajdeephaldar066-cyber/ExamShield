@@ -1170,13 +1170,15 @@ async function ensureTenantWorker(
   if (!worker.id) throw new ProvisioningError("cloudflare_worker_create_failed");
 
   let workerUrl = worker.subdomain?.url || "";
-  if (!workerUrl) {
+  let subdomainEnabled = worker.subdomain?.enabled === true;
+  if (!workerUrl || !subdomainEnabled) {
     const refreshed = await cloudflareApi<CloudflareWorkerResource>(
       accessToken, "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(worker.id),
     );
-    workerUrl = refreshed?.subdomain?.url || "";
+    workerUrl = refreshed?.subdomain?.url || workerUrl;
+    subdomainEnabled = refreshed?.subdomain?.enabled === true;
   }
-  if (!worker.subdomain?.enabled || !workerUrl) throw new ProvisioningError("cloudflare_workers_dev_subdomain_required");
+  if (!subdomainEnabled || !workerUrl) throw new ProvisioningError("cloudflare_workers_dev_subdomain_required");
   let parsedWorkerUrl: URL;
   try { parsedWorkerUrl = new URL(workerUrl); }
   catch { throw new ProvisioningError("cloudflare_worker_url_invalid"); }
@@ -1185,10 +1187,11 @@ async function ensureTenantWorker(
     throw new ProvisioningError("cloudflare_worker_url_invalid");
   }
 
-  await env.DB.prepare(
+  const saved = await env.DB.prepare(
     "UPDATE tenant_deployments SET cloudflare_worker_id = ?, worker_url = ?, provisioning_step = 'deploying_worker', provisioning_lease_expires_at = ?, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
   ).bind(worker.id, parsedWorkerUrl.origin, Math.floor(Date.now() / 1000) + PROVISIONING_LEASE_SECONDS,
     Math.floor(Date.now() / 1000), row.tenant_id, leaseId).run();
+  if (saved.meta.changes !== 1) throw new ProvisioningError("provisioning_lease_lost");
 
   const version = await cloudflareJson<{ id?: string }>(
     accessToken,
@@ -1356,18 +1359,19 @@ async function provisionTenant(request: Request, tenantId: string, env: Env): Pr
     }
 
     const completedAt = Math.floor(Date.now() / 1000);
-    await env.DB.batch([
+    const completion = await env.DB.batch([
       env.DB.prepare(
         "UPDATE tenant_deployments SET cloudflare_worker_id = ?, worker_url = ?, schema_version = ?, provisioning_step = 'healthy', last_error_code = NULL, last_health_check_at = ?, provisioning_lease_id = NULL, provisioning_lease_expires_at = NULL, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
       ).bind(deployed.workerId, deployed.workerUrl, TENANT_SCHEMA_VERSION, completedAt, completedAt, tenantId, leaseId),
-      env.DB.prepare("UPDATE tenants SET status = 'active', updated_at = ? WHERE tenant_id = ?")
-        .bind(completedAt, tenantId),
+      env.DB.prepare("UPDATE tenants SET status = 'active', updated_at = ? WHERE tenant_id = ? AND EXISTS (SELECT 1 FROM tenant_deployments WHERE tenant_id = ? AND provisioning_step = 'healthy' AND worker_url = ? AND updated_at = ?)")
+        .bind(completedAt, tenantId, tenantId, deployed.workerUrl, completedAt),
       env.DB.prepare(
-        "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'tenant.provisioned', ?, ?)",
+        "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) SELECT ?, ?, ?, 'tenant.provisioned', ?, ? WHERE EXISTS (SELECT 1 FROM tenants WHERE tenant_id = ? AND status = 'active' AND updated_at = ?)",
       ).bind(crypto.randomUUID(), tenantId, userId,
         JSON.stringify({ cloudflare_account_id: initial.cloudflare_account_id, schema_version: TENANT_SCHEMA_VERSION }),
-        completedAt),
+        completedAt, tenantId, completedAt),
     ]);
+    if (completion[0]?.meta.changes !== 1) throw new ProvisioningError("provisioning_lease_lost");
     return json({ status: "healthy", workerUrl: deployed.workerUrl, schemaVersion: TENANT_SCHEMA_VERSION });
   } catch (error) {
     const code = error instanceof ProvisioningError ? error.code : "provisioning_unexpected_error";
@@ -1376,11 +1380,11 @@ async function provisionTenant(request: Request, tenantId: string, env: Env): Pr
       env.DB.prepare(
         "UPDATE tenant_deployments SET provisioning_step = 'failed', last_error_code = ?, provisioning_lease_id = NULL, provisioning_lease_expires_at = NULL, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
       ).bind(code, failedAt, tenantId, leaseId),
-      env.DB.prepare("UPDATE tenants SET status = 'provisioning_failed', updated_at = ? WHERE tenant_id = ?")
-        .bind(failedAt, tenantId),
+      env.DB.prepare("UPDATE tenants SET status = 'provisioning_failed', updated_at = ? WHERE tenant_id = ? AND EXISTS (SELECT 1 FROM tenant_deployments WHERE tenant_id = ? AND provisioning_step = 'failed' AND last_error_code = ? AND provisioning_lease_id IS NULL AND updated_at = ?)")
+        .bind(failedAt, tenantId, tenantId, code, failedAt),
       env.DB.prepare(
-        "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'tenant.provisioning_failed', ?, ?)",
-      ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ error_code: code }), failedAt),
+        "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) SELECT ?, ?, ?, 'tenant.provisioning_failed', ?, ? WHERE EXISTS (SELECT 1 FROM tenants WHERE tenant_id = ? AND status = 'provisioning_failed' AND updated_at = ?)",
+      ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ error_code: code }), failedAt, tenantId, failedAt),
     ]);
     return json({
       error: "Tenant provisioning did not complete.",
