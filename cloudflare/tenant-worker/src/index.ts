@@ -605,6 +605,23 @@ async function submitStudentAttempt(examId: string, attemptId: string, request: 
   return json(attemptResult(result));
 }
 
+async function finalizeExpiredAttempts(examId: string, env: Env, forceClose = false): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  const rows = await env.DB.prepare(
+    "SELECT attempt_id, answers_json, violations FROM attempts WHERE exam_id = ? AND status = 'active' AND (? = 1 OR expires_at <= ?)",
+  ).bind(examId, forceClose ? 1 : 0, now).all<{
+    attempt_id: string; answers_json: string; violations: number;
+  }>();
+  for (const row of rows.results || []) {
+    let answers: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(row.answers_json || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) answers = parsed;
+    } catch { /* corrupt autosave is finalized as unanswered */ }
+    await finalizeAttempt(examId, row.attempt_id, answers, row.violations, true, env);
+  }
+}
+
 async function getStudentExam(examId: string, env: Env): Promise<Response> {
   const exam = await env.DB.prepare(
     "SELECT exam_id, title, time_limit_minutes, max_students, status FROM exams WHERE exam_id = ?",
@@ -613,6 +630,7 @@ async function getStudentExam(examId: string, env: Env): Promise<Response> {
     max_students: number; status: string;
   }>();
   if (!exam) return json({ error: "Exam session not found." }, 404);
+  await finalizeExpiredAttempts(examId, env, exam.status !== "open");
 
   const [attempts, questionRows] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS total FROM attempts WHERE exam_id = ?")
@@ -664,6 +682,7 @@ async function getExamResults(request: Request, examId: string, env: Env): Promi
   ).bind(examId).first<{ exam_id: string; title: string; status: string; max_students: number; created_by_user_id: string }>();
   if (!exam) return json({ error: "Exam session not found." }, 404);
   if (!admin && exam.created_by_user_id !== teacher.userId) return json({ error: "Exam access denied." }, 403);
+  await finalizeExpiredAttempts(examId, env, exam.status !== "open");
 
   const rows = await env.DB.prepare(
     "SELECT attempt_id, student_name, status, started_at, expires_at, last_seen_at, questions_attempted, correct_answers, wrong_answers, score, total_gradable, percentage, violations, auto_submitted, submitted_at FROM attempts WHERE exam_id = ? ORDER BY started_at ASC",
@@ -693,6 +712,8 @@ async function endExam(request: Request, examId: string, env: Env): Promise<Resp
     "UPDATE exams SET status = 'ended', ended_at = ? WHERE exam_id = ? AND status = 'open' AND (created_by_user_id = ? OR ? = 1) RETURNING exam_id",
   ).bind(now, examId, teacher.userId, admin ? 1 : 0).first<{ exam_id: string }>();
   if (!result) return json({ error: "Exam not found, already closed, or access denied." }, 404);
+  // Stop new writes first, then finalize from the last server-acknowledged answers.
+  await finalizeExpiredAttempts(examId, env, true);
   return json({ ended: true, examId });
 }
 
