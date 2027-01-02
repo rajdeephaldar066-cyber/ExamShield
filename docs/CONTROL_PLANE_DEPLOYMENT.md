@@ -153,13 +153,16 @@ production authentication.
 - `GATEWAY_PRIVATE_KEY`
 
 The `APP_ORIGIN`, `API_ORIGIN`, callback URI and gateway issuer values are
-already in `wrangler.toml`. Do not put secrets in `[vars]`.
+already in `wrangler.toml`. Do not put secrets in `[vars]`. The initial
+deployment can safely run without the OAuth credentials and gateway signing
+keys; authentication and provisioning must remain disabled until they are
+added.
 
 You can also set secrets through `npx wrangler secret put KEY` from this
-directory. Wrangler's `secret put` command creates a new Worker version and
-deploys it immediately, so avoid treating it as a staging-only operation.
-Cloudflare Dashboard can be used to add the set of variables/secrets as part
-of initial configuration.
+directory after the first deployment. Wrangler's `secret put` command creates
+a new Worker version and deploys it immediately, so avoid treating it as a
+staging-only operation. The Cloudflare Dashboard can be used to add the set of
+variables/secrets after the Worker exists.
 
 ## 6. Apply migrations and deploy the Worker
 
@@ -177,11 +180,23 @@ Worker. Control-plane migrations `0001` through `0006` create the operator's
 metadata schema, including identities, sessions, workspaces, OAuth connection
 metadata, invitations and provisioning checkpoints.
 
-Do not manually create or migrate a shared tenant D1 database here. Tenant D1
+At this stage the health endpoint can run, but Google sign-in, Cloudflare
+account linking and provisioning must remain disabled until Step 7. Do not
+manually create or migrate a shared tenant D1 database here. Tenant D1
 databases are created independently in each connected customer Cloudflare
 account by the BYOC provisioning flow.
 
-## 7. Connect Vercel to the deployed Worker
+## 7. Configure runtime variables and secrets
+
+Now that the Worker exists, open Cloudflare Dashboard → Workers & Pages →
+`examshield-control-plane` → Settings → Variables and Secrets. Add the
+non-secret variables and secrets prepared in Step 5. Confirm the deployed
+Worker has the exact values before starting real OAuth flows.
+
+Adding or changing a secret creates a new Worker version. After configuring
+the required variables/secrets, verify the latest deployment is healthy.
+
+## 8. Connect Vercel to the deployed Worker
 
 Wrangler prints the central Worker URL, usually:
 
@@ -210,7 +225,7 @@ Expected healthy response:
 Also test that a preflight from the frontend origin is allowed and an unrelated
 origin is rejected. Health alone does not verify session cookies or OAuth.
 
-## 8. Production authentication acceptance tests
+## 9. Production authentication acceptance tests
 
 Before public login is enabled, test in a real browser:
 
@@ -231,7 +246,7 @@ Before public login is enabled, test in a real browser:
 Use a separate disposable Cloudflare account for provisioning tests. Do not
 test by creating a real customer tenant in the operator's production account.
 
-## 9. Explicitly not part of this deployment
+## 10. Explicitly not part of this deployment
 
 - No tenant Worker or tenant D1 is deployed centrally.
 - No teacher/institution Cloudflare account is connected yet.
