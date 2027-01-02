@@ -49,8 +49,12 @@ export interface WorkspaceInvitation {
   status: "pending" | "redeemed" | "revoked" | "expired" | string;
 }
 
-export interface CreatedInvitation extends WorkspaceInvitation {
+export interface CreatedInvitation {
+  id: string;
   code: string;
+  role: string;
+  intendedEmail: string | null;
+  expiresAt: number;
 }
 
 export interface ProvisioningState {
