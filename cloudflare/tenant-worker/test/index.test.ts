@@ -29,11 +29,33 @@ type CodeRow = {
   redeemed_attempt_id: string | null;
   created_at: number;
 };
+type AttemptRow = {
+  attempt_id: string;
+  exam_id: string;
+  student_name: string;
+  client_id_hash: string;
+  status: "active" | "submitted";
+  started_at: number;
+  expires_at: number;
+  last_seen_at: number;
+  answers_json: string;
+  questions_attempted: number;
+  violations: number;
+  score: number | null;
+  total_gradable: number | null;
+  correct_answers: number | null;
+  wrong_answers: number | null;
+  percentage: number | null;
+  auto_submitted: number;
+  submitted_at: number | null;
+  student_code_hash: string;
+};
 
 function makeDatabase() {
   const exams = new Map<string, ExamRow>();
   const questions: QuestionRow[] = [];
   const codes: CodeRow[] = [];
+  const attempts = new Map<string, AttemptRow>();
   const assertionUses = new Set<string>();
 
   const DB = {
@@ -52,6 +74,65 @@ function makeDatabase() {
             assertionUses.add(jtiHash);
             return { jti_hash: jtiHash } as T;
           }
+          if (sql.startsWith("SELECT exam_id, status, time_limit_minutes")) {
+            const [examId] = values as [string];
+            return exams.get(examId) || null;
+          }
+          if (sql.startsWith("SELECT status FROM exams")) {
+            const [examId] = values as [string];
+            const exam = exams.get(examId);
+            return exam ? { status: exam.status } as T : null;
+          }
+          if (sql.startsWith("SELECT * FROM attempts WHERE exam_id = ? AND client_id_hash = ?")) {
+            const [examId, clientHash] = values as [string, string];
+            return [...attempts.values()].find((row) => row.exam_id === examId && row.client_id_hash === clientHash) || null;
+          }
+          if (sql.startsWith("SELECT * FROM attempts WHERE attempt_id = ? AND exam_id = ?")) {
+            const [attemptId, examId] = values as [string, string];
+            const row = attempts.get(attemptId);
+            return row?.exam_id === examId ? row as T : null;
+          }
+          if (sql.startsWith("SELECT redeemed_attempt_id FROM student_codes")) {
+            const [examId, codeHash] = values as [string, string];
+            const code = codes.find((row) => row.exam_id === examId && row.code_hash === codeHash);
+            return code ? { redeemed_attempt_id: code.redeemed_attempt_id } as T : null;
+          }
+          if (sql.startsWith("SELECT max_students,")) {
+            const [countExamId, examId] = values as [string, string];
+            const exam = exams.get(examId);
+            if (!exam || exam.status !== "open") return null;
+            return { max_students: exam.max_students, started: [...attempts.values()].filter((row) => row.exam_id === countExamId).length } as T;
+          }
+          if (sql.startsWith("UPDATE attempts SET answers_json")) {
+            const [answers, attempted, violations, now, attemptId, examId, expiryNow, openExamId] =
+              values as [string, number, number, number, string, string, number, string];
+            const row = attempts.get(attemptId);
+            const exam = exams.get(openExamId);
+            if (!row || row.exam_id !== examId || row.status !== "active" ||
+                row.expires_at <= expiryNow || exam?.status !== "open") return null;
+            row.answers_json = answers;
+            row.questions_attempted = attempted;
+            row.violations = Math.max(row.violations, violations);
+            row.last_seen_at = now;
+            return { last_seen_at: now } as T;
+          }
+          if (sql.startsWith("UPDATE exams SET status = 'ended'")) {
+            const [now, examId, userId, admin] = values as [number, string, string, number];
+            const exam = exams.get(examId);
+            if (!exam || exam.status !== "open" || (exam.created_by_user_id !== userId && admin !== 1)) return null;
+            exam.status = "ended";
+            return { exam_id: examId } as T;
+          }
+          if (sql.startsWith("SELECT * FROM exams")) {
+            const [examId] = values as [string];
+            return exams.get(examId) || null;
+          }
+          if (sql.includes("INSERT INTO gateway_assertion_uses")) {
+            const [jtiHash] = values as [string, number];
+            if (assertionUses.has(jtiHash)) return null;
+            assertionUses.add(jtiHash);
+            return { jti_hash: jtiHash } as T;
+          }
           if (sql.startsWith("SELECT exam_id, title, time_limit_minutes")) {
             const [examId] = values as [string];
             return exams.get(examId) || null;
@@ -60,6 +141,24 @@ function makeDatabase() {
           return null;
         },
         async all<T>() {
+          if (sql.startsWith("SELECT question_id, correct_answer FROM questions")) {
+            const [examId] = values as [string];
+            return { results: questions.filter((row) => row.exam_id === examId).map((row) => ({
+              question_id: row.question_id, correct_answer: row.correct_answer,
+            })) as T[] };
+          }
+          if (sql.startsWith("SELECT attempt_id, answers_json, violations FROM attempts")) {
+            const [examId, force, now] = values as [string, number, number];
+            return { results: [...attempts.values()].filter((row) =>
+              row.exam_id === examId && row.status === "active" && (force === 1 || row.expires_at <= now)
+            ).map((row) => ({
+              attempt_id: row.attempt_id, answers_json: row.answers_json, violations: row.violations,
+            })) as T[] };
+          }
+          if (sql.startsWith("SELECT attempt_id, student_name, status, started_at")) {
+            const [examId] = values as [string];
+            return { results: [...attempts.values()].filter((row) => row.exam_id === examId) as T[] };
+          }
           if (sql.includes("SELECT question_id, text, type, options_json FROM questions")) {
             const [examId] = values as [string];
             return { results: questions.filter((row) => row.exam_id === examId) as T[] };
@@ -67,7 +166,58 @@ function makeDatabase() {
           return { results: [] as T[] };
         },
         async run() {
-          if (sql.startsWith("INSERT INTO exams")) {
+          if (sql.startsWith("UPDATE student_codes SET redeemed_attempt_id")) {
+            const [attemptId, examId, codeHash, checkExamId, countExamId] =
+              values as [string, string, string, string, string];
+            const code = codes.find((row) => row.exam_id === examId && row.code_hash === codeHash);
+            const exam = exams.get(checkExamId);
+            const started = [...attempts.values()].filter((row) => row.exam_id === countExamId).length;
+            if (!code || code.redeemed_attempt_id !== null || !exam || exam.status !== "open" || started >= exam.max_students) {
+              return { results: [], meta: { changes: 0 } };
+            }
+            code.redeemed_attempt_id = attemptId;
+            return { results: [{ code_hash: codeHash }], meta: { changes: 1 } };
+          } else if (sql.startsWith("INSERT INTO attempts")) {
+            const [attemptId, examId, studentName, clientHash, startedAt, expiresAt, lastSeenAt, codeHash, checkExamId, checkCodeHash, redeemedId] =
+              values as [string, string, string, string, number, number, number, string, string, string, string];
+            const code = codes.find((row) => row.exam_id === checkExamId && row.code_hash === checkCodeHash);
+            if (!code || code.redeemed_attempt_id !== redeemedId) return { meta: { changes: 0 } };
+            const row: AttemptRow = {
+              attempt_id: attemptId, exam_id: examId, student_name: studentName,
+              client_id_hash: clientHash, status: "active", started_at: startedAt,
+              expires_at: expiresAt, last_seen_at: lastSeenAt, answers_json: "{}",
+              questions_attempted: 0, violations: 0, score: null, total_gradable: null,
+              correct_answers: null, wrong_answers: null, percentage: null,
+              auto_submitted: 0, submitted_at: null, student_code_hash: codeHash,
+            };
+            if ([...attempts.values()].some((existing) => existing.exam_id === examId && existing.client_id_hash === clientHash)) {
+              throw new Error("unique attempt");
+            }
+            attempts.set(attemptId, row);
+            return { meta: { changes: 1 } };
+          } else if (sql.startsWith("UPDATE attempts SET status = 'submitted'")) {
+            const [answers, attempted, violations, score, total, correct, wrong, percentage, auto, submittedAt, lastSeenAt, attemptId, examId] =
+              values as [string, number, number, number, number, number, number, number, number, number, number, string, string];
+            const row = attempts.get(attemptId);
+            if (!row || row.exam_id !== examId || row.status !== "active") return { meta: { changes: 0 } };
+            Object.assign(row, {
+              status: "submitted", answers_json: answers, questions_attempted: attempted,
+              violations, score, total_gradable: total, correct_answers: correct,
+              wrong_answers: wrong, percentage, auto_submitted: auto,
+              submitted_at: submittedAt, last_seen_at: lastSeenAt,
+            });
+            return { meta: { changes: 1 } };
+          } else if (sql.startsWith("UPDATE exams SET status = 'completed'")) {
+            const [completedAt, examId, countExamId, pendingExamId] = values as [number, string, string, string];
+            const exam = exams.get(examId);
+            const rows = [...attempts.values()].filter((row) => row.exam_id === countExamId);
+            if (exam && exam.status === "open" && rows.length >= exam.max_students &&
+                ![...attempts.values()].some((row) => row.exam_id === pendingExamId && row.status !== "submitted")) {
+              exam.status = "completed";
+            }
+          } else if (sql.startsWith("DELETE FROM gateway_assertion_uses")) {
+            // Expired replay identifiers are best-effort garbage collection.
+          } else if (sql.startsWith("INSERT INTO exams")) {
             const [examId, title, timeLimit, maxStudents, creator, createdAt] =
               values as [string, string, number, number, string, number];
             exams.set(examId, {
@@ -113,6 +263,7 @@ function makeDatabase() {
     exams,
     questions,
     codes,
+    attempts,
     assertionUses,
   };
   return DB;
