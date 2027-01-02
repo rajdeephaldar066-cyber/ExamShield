@@ -127,7 +127,7 @@ jobs:
           npx wrangler d1 migrations apply examshield-tenant --local
           npx wrangler d1 migrations apply examshield-tenant --local
 
-  vercel-api-proxy:
+  cloudflare-pages-api-gateway:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -138,5 +138,6 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Validate Vercel API proxy routing
-        run: node --test api-proxy/test/*.test.mjs
+      - name: Test Cloudflare Pages API gateway
+        working-directory: ./api-proxy
+        run: npm test
