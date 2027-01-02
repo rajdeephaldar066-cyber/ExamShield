@@ -52,29 +52,39 @@ The public API origin will be:
 
 `https://api.examshield.run.place`
 
-The Pages project is configured from the repository's `api-proxy/` directory:
+This repository uses 64-character SHA-256 Git commit IDs. Cloudflare
+documents that Pages Git integration supports SHA-1 repositories only, so the
+API gateway must use a **Direct Upload** Pages project deployed through
+Wrangler from GitHub Actions. Do not connect it through Pages Git integration.
 
-- Root directory: `api-proxy`.
-- Build command: empty / no build command.
-- Build output directory: `public`.
-- Functions source: `functions/api/[[path]].js`.
+Create the Direct Upload project once with Wrangler, then deploy using
+`.github/workflows/deploy-api-gateway.yml`:
+
+- Project name: `examshield-api-gateway`.
+- Production branch: `main`.
+- Wrangler working directory: `api-proxy/`.
+- Static output: `public/`.
+- Pages Function source: `functions/api/[[path]].js`.
 - Production variable: `CONTROL_PLANE_ORIGIN`, the exact HTTPS
   `.workers.dev` origin of the central control-plane Worker.
 
+The workflow deploys with Wrangler from the project directory so the
+`functions/` directory is included. Dashboard drag-and-drop does not compile
+the Functions directory; use the Wrangler workflow for every deployment.
 The Function forwards only `/api/*` requests to the configured control-plane
 origin. It does not accept a target host from the browser. The outgoing fetch
-uses manual redirect handling, which is required for OAuth `302 Location`
-responses. It returns the upstream response directly so `Set-Cookie`,
-including multiple cookies, response status and CORS headers remain intact.
-The output directory contains `_routes.json` so static assets do not invoke
-the Function.
+uses manual redirect handling for OAuth `302 Location` responses and returns
+the upstream response directly so `Set-Cookie`, multiple cookies, status and
+CORS headers remain intact. The output directory contains `_routes.json` so
+static assets do not invoke the Function.
 
 Cloudflare Pages custom subdomains do not require the parent domain to be an
 active Cloudflare zone. Add `api.examshield.run.place` in Pages → Custom
-domains, then create the exact CNAME/alias in DNS Exit pointing to the
-`.pages.dev` hostname. Cloudflare provisions HTTPS after the hostname is
-activated. Do not use Workers Custom Domains for this delegated subdomain;
-that feature has a separate active-zone/zone-ownership requirement.
+domains before creating the external DNS record, then create the exact
+CNAME/Alias in DNS Exit pointing to the project's `.pages.dev` hostname.
+Cloudflare provisions HTTPS after the hostname is activated. Do not use
+Workers Custom Domains for this delegated subdomain; that feature has a
+separate active-zone/zone-ownership requirement.
 
 See [the Cloudflare Pages API gateway deployment guide](../api-proxy/README.md)
 and [the central control-plane deployment guide](CONTROL_PLANE_DEPLOYMENT.md).
