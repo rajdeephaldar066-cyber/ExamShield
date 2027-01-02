@@ -76,9 +76,10 @@ The original teacher-hosted FastAPI implementation remains the source for exam b
 - `POST /api/tenants/{tenant_id}/provision` — owner/admin only; retries safely after partial failure.
 - `GET /api/tenants/{tenant_id}/provisioning` — active members can inspect the non-secret provisioning state.
 
-The provisioning Worker uses the current Cloudflare Workers resource and version
-APIs (create Worker, create version with `deploy=true`), not the legacy multipart
-script-upload endpoint. It creates the D1 database in the selected account,
+The provisioning Worker uses Cloudflare's resource-oriented Workers API to create
+the Worker and upload an immutable version, then explicitly deploys that version
+through the Workers Scripts Deployment API. Version creation alone does not
+receive production traffic. It creates the D1 database in the selected account,
 applies the versioned migration using the D1 Query API, deploys the compiled
 tenant Worker with the D1 binding and tenant gateway configuration, then calls
 `/api/health` before marking the tenant active.
