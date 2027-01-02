@@ -196,10 +196,12 @@ function makeDatabase() {
             attempts.set(attemptId, row);
             return { meta: { changes: 1 } };
           } else if (sql.startsWith("UPDATE attempts SET status = 'submitted'")) {
-            const [answers, attempted, violations, score, total, correct, wrong, percentage, auto, submittedAt, lastSeenAt, attemptId, examId] =
-              values as [string, number, number, number, number, number, number, number, number, number, number, string, string];
+            const [answers, attempted, violations, score, total, correct, wrong, percentage, auto, submittedAt, lastSeenAt, attemptId, examId, allowClosed, gateExamId] =
+              values as [string, number, number, number, number, number, number, number, number, number, number, string, string, number, string];
             const row = attempts.get(attemptId);
-            if (!row || row.exam_id !== examId || row.status !== "active") return { meta: { changes: 0 } };
+            const gateExam = exams.get(gateExamId);
+            if (!row || row.exam_id !== examId || row.status !== "active" ||
+                (allowClosed !== 1 && gateExam?.status !== "open")) return { meta: { changes: 0 } };
             Object.assign(row, {
               status: "submitted", answers_json: answers, questions_attempted: attempted,
               violations, score, total_gradable: total, correct_answers: correct,
