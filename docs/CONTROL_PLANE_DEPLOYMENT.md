@@ -12,7 +12,7 @@ Public origins:
 - Control-plane origin: the `workers.dev` URL printed by Wrangler after deploy
 
 The Vercel project at `api-proxy/` forwards the public API hostname to the
-control-plane Worker. See [the API proxy guide](VERCEL_API_PROXY.md) and
+control-plane Worker. See [the API proxy guide](../api-proxy/README.md) and
 [deployment origins](DEPLOYMENT_ORIGINS.md).
 
 ## 0. Preconditions
@@ -133,9 +133,9 @@ The provisioner verifies the pair before creating any tenant resources.
 
 ## 5. Add Worker variables and secrets
 
-In Cloudflare Dashboard → Workers & Pages → `examshield-control-plane` →
-Settings → Variables and Secrets, configure the following before enabling
-production authentication.
+Prepare the following values. The Worker does not exist until the initial
+deployment in Step 6, so add them in the Dashboard only after that first
+deployment. Keep production sign-in disabled until every value is configured.
 
 **Non-secret variables**
 
