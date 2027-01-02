@@ -131,7 +131,10 @@ describe("BYOC tenant provisioning", () => {
   it("resumes after a failed health check without duplicating the D1 database or Worker", async () => {
     const encryptionKey = new Uint8Array(32).fill(7);
     const accessCiphertext = await encryptForTest("mock-cloudflare-access-token", encryptionKey);
-    const publicKey = base64Url(new Uint8Array(32).fill(9));
+    const gatewayPair = await crypto.subtle.generateKey({ name: "Ed25519" } as AlgorithmIdentifier, true, ["sign", "verify"]) as CryptoKeyPair;
+    const gatewayPrivateKey = base64Url(new Uint8Array(await crypto.subtle.exportKey("pkcs8", gatewayPair.privateKey)));
+    const gatewayPublicKey = base64Url(new Uint8Array(await crypto.subtle.exportKey("raw", gatewayPair.publicKey)));
+    const publicKey = gatewayPublicKey;
     const db = makeProvisioningDatabase(
       await digest(sessionToken),
       accessCiphertext,
@@ -141,7 +144,7 @@ describe("BYOC tenant provisioning", () => {
       APP_ORIGIN: "https://examshield.example",
       DB: db.DB,
       GATEWAY_ISSUER: "https://api.examshield.example",
-      GATEWAY_PRIVATE_KEY: "",
+      GATEWAY_PRIVATE_KEY: gatewayPrivateKey,
       GATEWAY_PUBLIC_KEY: publicKey,
       CLOUDFLARE_OAUTH_CLIENT_ID: "client-id",
       CLOUDFLARE_OAUTH_CLIENT_SECRET: "client-secret",
@@ -158,6 +161,7 @@ describe("BYOC tenant provisioning", () => {
     let healthChecks = 0;
     let d1Creates = 0;
     let workerCreates = 0;
+    let workerVersionUploads = 0;
     let workerDeployments = 0;
     let schemaApplications = 0;
     const cloudflareRequests: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
@@ -202,7 +206,7 @@ describe("BYOC tenant provisioning", () => {
         return Response.json({ success: true, result: workerResource });
       }
       if (url.hostname === "api.cloudflare.com" && url.pathname.endsWith("/versions") && method === "POST") {
-        workerDeployments += 1;
+        workerVersionUploads += 1;
         const bindings = body?.bindings as Array<Record<string, unknown>>;
         expect(bindings).toEqual(expect.arrayContaining([
           expect.objectContaining({ type: "d1", name: "DB", database_id: "database-uuid" }),
@@ -215,7 +219,12 @@ describe("BYOC tenant provisioning", () => {
           content_type: "application/javascript+module",
         });
         expect(String(modules?.[0]?.content_base64 || "").length).toBeGreaterThan(1000);
-        return Response.json({ success: true, result: { id: "version-id-" + workerDeployments } });
+        return Response.json({ success: true, result: { id: "version-id-" + workerVersionUploads } });
+      }
+      if (url.hostname === "api.cloudflare.com" && url.pathname.endsWith("/deployments") && method === "POST") {
+        workerDeployments += 1;
+        expect(body).toMatchObject({ strategy: "percentage", versions: [{ percentage: 100, version_id: "version-id-" + workerDeployments }] });
+        return Response.json({ success: true, result: { id: "deployment-id-" + workerDeployments } });
       }
       if (url.hostname.endsWith(".workers.dev") && url.pathname === "/api/health") {
         healthChecks += 1;
@@ -264,6 +273,7 @@ describe("BYOC tenant provisioning", () => {
     expect(db.state.audits.length).toBe(2);
     expect(d1Creates).toBe(1);
     expect(workerCreates).toBe(1);
+    expect(workerVersionUploads).toBe(2);
     expect(workerDeployments).toBe(2);
     expect(schemaApplications).toBe(1);
 
