@@ -324,7 +324,7 @@ describe("ExamShield BYOC control plane", () => {
     expect(response.status).toBe(201);
     expect(await response.json()).toEqual({ created: true });
     expect(forwarded).toBeTruthy();
-    const upstream = forwarded as Request;
+    const upstream = forwarded as unknown as Request;
     expect(upstream.url).toBe("https://examshield-tenant.example.workers.dev/api/v1/exam/create");
     expect(upstream.headers.get("cookie")).toBeNull();
     expect(upstream.headers.get("authorization")).toMatch(/^Bearer /);
