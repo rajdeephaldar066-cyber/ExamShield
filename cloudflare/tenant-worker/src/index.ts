@@ -738,6 +738,24 @@ export default {
       catch { return json({ error: "Unable to list exams." }, 503); }
     }
 
+    const startMatch = url.pathname.match(/^\/api\/v1\/exam\/([A-Za-z0-9_-]{1,128})\/start$/);
+    if (request.method === "POST" && startMatch) {
+      try { return await startStudentAttempt(startMatch[1], request, env); }
+      catch { return json({ error: "Unable to start this exam attempt." }, 503); }
+    }
+
+    const attemptActionMatch = url.pathname.match(/^\/api\/v1\/exam\/([A-Za-z0-9_-]{1,128})\/attempt\/([A-Za-z0-9_-]{16,128})\/(heartbeat|submit)$/);
+    if (attemptActionMatch && request.method === "POST") {
+      const [, examId, attemptId, action] = attemptActionMatch;
+      try {
+        return action === "heartbeat"
+          ? await studentHeartbeat(examId, attemptId, request, env)
+          : await submitStudentAttempt(examId, attemptId, request, env);
+      } catch {
+        return json({ error: "Unable to synchronize this exam attempt." }, 503);
+      }
+    }
+
     const resultsMatch = url.pathname.match(/^\/api\/v1\/exam\/([A-Za-z0-9_-]{1,128})\/results$/);
     if (request.method === "GET" && resultsMatch) {
       try { return await getExamResults(request, resultsMatch[1], env); }
