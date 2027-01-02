@@ -1134,6 +1134,7 @@ async function ensureTenantWorker(
   accountId: string,
   row: ProvisioningRow,
   env: Env,
+  leaseId: string,
 ): Promise<{ workerId: string; workerUrl: string }> {
   const tenantTag = "examshield-tenant-" + row.tenant_id.replaceAll("-", "");
   let worker: CloudflareWorkerResource | null = null;
@@ -1175,7 +1176,7 @@ async function ensureTenantWorker(
     );
     workerUrl = refreshed?.subdomain?.url || "";
   }
-  if (!workerUrl) throw new ProvisioningError("cloudflare_workers_dev_subdomain_required");
+  if (!worker.subdomain?.enabled || !workerUrl) throw new ProvisioningError("cloudflare_workers_dev_subdomain_required");
   let parsedWorkerUrl: URL;
   try { parsedWorkerUrl = new URL(workerUrl); }
   catch { throw new ProvisioningError("cloudflare_worker_url_invalid"); }
@@ -1185,20 +1186,13 @@ async function ensureTenantWorker(
   }
 
   await env.DB.prepare(
-    "UPDATE tenant_deployments SET cloudflare_worker_id = ?, worker_url = ?, provisioning_step = 'deploying_worker', provisioning_lease_expires_at = ?, updated_at = ? WHERE tenant_id = ?",
+    "UPDATE tenant_deployments SET cloudflare_worker_id = ?, worker_url = ?, provisioning_step = 'deploying_worker', provisioning_lease_expires_at = ?, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
   ).bind(worker.id, parsedWorkerUrl.origin, Math.floor(Date.now() / 1000) + PROVISIONING_LEASE_SECONDS,
-    Math.floor(Date.now() / 1000), row.tenant_id).run();
+    Math.floor(Date.now() / 1000), row.tenant_id, leaseId).run();
 
-  if (!env.GATEWAY_ISSUER || !env.GATEWAY_PUBLIC_KEY) {
-    throw new ProvisioningError("gateway_key_configuration_missing");
-  }
-  if (base64UrlToBytes(env.GATEWAY_PUBLIC_KEY).byteLength !== 32) {
-    throw new ProvisioningError("gateway_public_key_invalid");
-  }
-
-  await cloudflareJson(
+  const version = await cloudflareJson<{ id?: string }>(
     accessToken,
-    "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(worker.id) + "/versions?deploy=true",
+    "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(worker.id) + "/versions",
     "POST",
     {
       main_module: "index.js",
@@ -1220,14 +1214,69 @@ async function ensureTenantWorker(
       }],
     },
   );
+  if (!version.id) throw new ProvisioningError("cloudflare_worker_version_create_failed");
+  await cloudflareJson(
+    accessToken,
+    "/accounts/" + accountId + "/workers/scripts/" + encodeURIComponent(row.worker_name) + "/deployments",
+    "POST",
+    {
+      strategy: "percentage",
+      versions: [{ percentage: 100, version_id: version.id }],
+    },
+  );
   return { workerId: worker.id, workerUrl: parsedWorkerUrl.origin };
 }
 
 async function updateProvisioningStep(tenantId: string, leaseId: string, step: string, env: Env): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
-  await env.DB.prepare(
+  const result = await env.DB.prepare(
     "UPDATE tenant_deployments SET provisioning_step = ?, provisioning_lease_expires_at = ?, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
   ).bind(step, now + PROVISIONING_LEASE_SECONDS, now, tenantId, leaseId).run();
+  if (result.meta.changes !== 1) throw new ProvisioningError("provisioning_lease_lost");
+}
+
+async function validateGatewayKeyPair(env: Env): Promise<void> {
+  if (!env.GATEWAY_PRIVATE_KEY || !env.GATEWAY_PUBLIC_KEY || !env.GATEWAY_ISSUER) {
+    throw new ProvisioningError("gateway_key_configuration_missing");
+  }
+  const publicBytes = base64UrlToBytes(env.GATEWAY_PUBLIC_KEY);
+  if (publicBytes.byteLength !== 32) throw new ProvisioningError("gateway_public_key_invalid");
+
+  let privateKey: CryptoKey;
+  let publicKey: CryptoKey;
+  try {
+    privateKey = await crypto.subtle.importKey(
+      "pkcs8",
+      base64UrlToBytes(env.GATEWAY_PRIVATE_KEY),
+      { name: "Ed25519" } as AlgorithmIdentifier,
+      false,
+      ["sign"],
+    );
+    publicKey = await crypto.subtle.importKey(
+      "raw",
+      publicBytes,
+      { name: "Ed25519" } as AlgorithmIdentifier,
+      false,
+      ["verify"],
+    );
+  } catch {
+    throw new ProvisioningError("gateway_key_pair_invalid");
+  }
+
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const challengeBuffer = challenge.buffer as ArrayBuffer;
+  const signature = await crypto.subtle.sign(
+    { name: "Ed25519" } as AlgorithmIdentifier,
+    privateKey,
+    challengeBuffer,
+  );
+  const matches = await crypto.subtle.verify(
+    { name: "Ed25519" } as AlgorithmIdentifier,
+    publicKey,
+    signature,
+    challengeBuffer,
+  );
+  if (!matches) throw new ProvisioningError("gateway_key_pair_mismatch");
 }
 
 async function provisionTenant(request: Request, tenantId: string, env: Env): Promise<Response> {
@@ -1238,8 +1287,14 @@ async function provisionTenant(request: Request, tenantId: string, env: Env): Pr
   if (role !== "owner" && role !== "institution_admin") {
     return json({ error: "Workspace administrator access required." }, 403);
   }
-  if (!env.GATEWAY_ISSUER || !env.GATEWAY_PUBLIC_KEY || !env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY) {
+  if (!env.GATEWAY_ISSUER || !env.GATEWAY_PRIVATE_KEY || !env.GATEWAY_PUBLIC_KEY || !env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY) {
     return json({ error: "Provisioning is not configured on this deployment." }, 503);
+  }
+
+  try { await validateGatewayKeyPair(env); }
+  catch (error) {
+    const code = error instanceof ProvisioningError ? error.code : "gateway_key_pair_invalid";
+    return json({ error: "Gateway signing key configuration is invalid.", code }, 503);
   }
 
   const initial = await env.DB.prepare(
@@ -1288,7 +1343,7 @@ async function provisionTenant(request: Request, tenantId: string, env: Env): Pr
 
     const workerRow: ProvisioningRow = { ...initial, d1_database_id: databaseId };
     await updateProvisioningStep(tenantId, leaseId, "deploying_worker", env);
-    const deployed = await ensureTenantWorker(accessToken, initial.cloudflare_account_id, workerRow, env);
+    const deployed = await ensureTenantWorker(accessToken, initial.cloudflare_account_id, workerRow, env, leaseId);
 
     await updateProvisioningStep(tenantId, leaseId, "health_check", env);
     const healthResponse = await fetch(deployed.workerUrl + "/api/health", {
