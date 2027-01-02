@@ -300,13 +300,19 @@ function parseStudentPayload(value: unknown): {
   return { student_name: studentName, client_id: clientId, access_code: accessCode };
 }
 
-function parseAnswerPayload(value: unknown): { answers: Record<string, string>; violations: number } | null {
+function parseAnswerPayload(value: unknown): {
+  answers: Record<string, string>;
+  violations: number;
+  auto_submitted: boolean;
+} | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const body = value as Record<string, unknown>;
   const rawAnswers = body.answers === undefined ? {} : body.answers;
   const violations = body.violations === undefined ? 0 : body.violations;
+  const autoSubmitted = body.auto_submitted === undefined ? false : body.auto_submitted;
   if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers) ||
-      !Number.isInteger(violations) || Number(violations) < 0 || Number(violations) > 1000) return null;
+      !Number.isInteger(violations) || Number(violations) < 0 || Number(violations) > 1000 ||
+      typeof autoSubmitted !== "boolean") return null;
   const entries = Object.entries(rawAnswers as Record<string, unknown>);
   if (entries.length > 500 || entries.some(([key, answer]) =>
     !/^[1-9][0-9]{0,6}$/.test(key) || typeof answer !== "string" || answer.length > 2000
@@ -314,6 +320,7 @@ function parseAnswerPayload(value: unknown): { answers: Record<string, string>; 
   return {
     answers: Object.fromEntries(entries.map(([key, answer]) => [key, (answer as string).trim()])),
     violations: Number(violations),
+    auto_submitted: autoSubmitted,
   };
 }
 
@@ -604,7 +611,7 @@ async function submitStudentAttempt(examId: string, attemptId: string, request: 
   const ended = exam?.status !== "open";
   const result = await finalizeAttempt(
     examId, attemptId, payload.answers, Math.max(attempt.violations, payload.violations),
-    expired || ended, env, ended,
+    payload.auto_submitted || expired || ended, env, ended,
   );
   if (!result) return json({ error: "Unable to finalize this exam attempt." }, 503);
   if (result.status === "active") {
