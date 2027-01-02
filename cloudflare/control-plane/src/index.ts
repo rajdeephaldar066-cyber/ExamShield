@@ -53,8 +53,11 @@ interface SessionUser {
 const GOOGLE_DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration";
 const OIDC_STATE_COOKIE = "__Host-examshield_oidc";
 const SESSION_COOKIE = "__Host-examshield_session";
+const DEVICE_COOKIE = "__Host-examshield_device";
 const OIDC_STATE_TTL_SECONDS = 10 * 60;
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DEVICE_COOKIE_TTL_SECONDS = 365 * 24 * 60 * 60;
+const MAX_ACTIVE_DEVICES_PER_USER = 2;
 const encoder = new TextEncoder();
 
 function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
@@ -263,6 +266,14 @@ async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
   const codeChallenge = await sha256Base64Url(codeVerifier);
   const now = Math.floor(Date.now() / 1000);
   const returnPath = safeReturnPath(url.searchParams.get("return_to"));
+  const existingDeviceId = cookieValue(request, DEVICE_COOKIE);
+  const deviceId = existingDeviceId && /^[A-Za-z0-9_-]{43}$/.test(existingDeviceId)
+    ? existingDeviceId
+    : randomToken();
+  const startCookies = [setCookie(OIDC_STATE_COOKIE, `${browserBinding}.${codeVerifier}`, OIDC_STATE_TTL_SECONDS)];
+  if (!existingDeviceId || !/^[A-Za-z0-9_-]{43}$/.test(existingDeviceId)) {
+    startCookies.push(setCookie(DEVICE_COOKIE, deviceId, DEVICE_COOKIE_TTL_SECONDS));
+  }
 
   await env.DB.prepare(
     "INSERT INTO google_oauth_states (state_hash, browser_binding_hash, nonce_hash, return_path, expires_at, created_at, code_verifier_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -291,7 +302,7 @@ async function startGoogleLogin(request: Request, env: Env): Promise<Response> {
     code_challenge_method: "S256",
   }).toString();
 
-  return redirect(authorization.toString(), [setCookie(OIDC_STATE_COOKIE, `${browserBinding}.${codeVerifier}`, OIDC_STATE_TTL_SECONDS)]);
+  return redirect(authorization.toString(), startCookies);
 }
 
 async function completeGoogleLogin(request: Request, env: Env): Promise<Response> {
@@ -300,14 +311,16 @@ async function completeGoogleLogin(request: Request, env: Env): Promise<Response
   const code = url.searchParams.get("code") || "";
   const bindingCookie = cookieValue(request, OIDC_STATE_COOKIE);
   const [browserBinding, codeVerifier] = bindingCookie?.split(".") || [];
+  const deviceId = cookieValue(request, DEVICE_COOKIE);
   const clearState = clearCookie(OIDC_STATE_COOKIE);
   const failureUrl = new URL("/login?error=google_auth_failed", env.APP_ORIGIN).toString();
+  const deviceLimitUrl = new URL("/login?error=device_limit_reached", env.APP_ORIGIN).toString();
 
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REDIRECT_URI || !googleConfigIsValid(env)) {
     return redirect(failureUrl, [clearState]);
   }
 
-  if (!state || !code || !browserBinding || !codeVerifier || state.length > 2048 || code.length > 4096) {
+  if (!state || !code || !browserBinding || !codeVerifier || !deviceId || !/^[A-Za-z0-9_-]{43}$/.test(deviceId) || state.length > 2048 || code.length > 4096) {
     return redirect(failureUrl, [clearState]);
   }
 
@@ -357,9 +370,15 @@ async function completeGoogleLogin(request: Request, env: Env): Promise<Response
     const sessionToken = randomToken();
     const sessionHash = await sha256(sessionToken);
     const expiresAt = timestamp + SESSION_TTL_SECONDS;
-    await env.DB.prepare(
-      "INSERT INTO app_sessions (session_hash, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-    ).bind(sessionHash, user.user_id, timestamp, expiresAt, timestamp).run();
+    const deviceHash = await sha256(deviceId);
+    const session = await env.DB.prepare(
+      "INSERT INTO app_sessions (session_hash, user_id, created_at, expires_at, last_seen_at, device_hash) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM app_sessions WHERE user_id = ? AND expires_at > ? AND (device_hash IS NULL OR device_hash != ?)) < 2 ON CONFLICT(user_id, device_hash) DO UPDATE SET session_hash = excluded.session_hash, created_at = excluded.created_at, expires_at = excluded.expires_at, last_seen_at = excluded.last_seen_at RETURNING session_hash",
+    ).bind(
+      sessionHash, user.user_id, timestamp, expiresAt, timestamp, deviceHash,
+      user.user_id, timestamp, deviceHash,
+    ).first<{ session_hash: string }>();
+
+    if (!session) return redirect(deviceLimitUrl, [clearState]);
 
     const destination = new URL(safeReturnPath(pending.return_path), env.APP_ORIGIN).toString();
     return redirect(destination, [
