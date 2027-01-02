@@ -80,6 +80,22 @@ jobs:
         working-directory: ./cloudflare/control-plane
         run: npm install --no-audit --no-fund
 
+      - name: Verify local key generator
+        working-directory: ./cloudflare/control-plane
+        run: |
+          npm run generate:secrets
+          node --input-type=module -e '
+            import { readFileSync, statSync } from "node:fs";
+            const path = ".secrets.generated.json";
+            const data = JSON.parse(readFileSync(path, "utf8"));
+            const mode = statSync(path).mode & 0o777;
+            if (mode !== 0o600) throw new Error("Generated secret file is not mode 0600");
+            if (Buffer.from(data.CLOUDFLARE_TOKEN_ENCRYPTION_KEY, "base64url").length !== 32) throw new Error("Invalid AES key length");
+            if (Buffer.from(data.GATEWAY_PUBLIC_KEY, "base64url").length !== 32) throw new Error("Invalid Ed25519 public key length");
+            if (!data.GATEWAY_PRIVATE_KEY) throw new Error("Missing Ed25519 private key");
+          '
+          rm .secrets.generated.json
+
       - name: Generate deployable tenant Worker bundle
         working-directory: ./cloudflare/control-plane
         run: npm run build:tenant-worker
