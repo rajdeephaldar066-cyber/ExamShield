@@ -552,10 +552,8 @@ async function proxyTenantRequest(
   if (request.headers.get("Origin") !== env.APP_ORIGIN) {
     return json({ error: "Origin not allowed." }, 403);
   }
-  if (new URL(request.url).search || request.headers.has("Cookie") === false) {
-    // Cookies are required here: public student requests are still made from
-    // the ExamShield application browser, but the tenant never receives them.
-    if (new URL(request.url).search) return json({ error: "Query parameters are not supported on this route." }, 400);
+  if (new URL(request.url).search) {
+    return json({ error: "Query parameters are not supported on this route." }, 400);
   }
 
   const method = request.method.toUpperCase();
