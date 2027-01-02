@@ -917,7 +917,7 @@ async function completeCloudflareOAuth(request: Request, env: Env): Promise<Resp
       token.expires_in ? timestamp + token.expires_in : null,
       JSON.stringify((token.scope || env.CLOUDFLARE_OAUTH_SCOPES).split(" ").filter(Boolean)),
       JSON.stringify(accounts), timestamp + CLOUDFLARE_PENDING_TTL_SECONDS, timestamp).run();
-    return redirect(new URL("/settings/cloudflare?workspace=" + encodeURIComponent(pending.tenant_id) + "&select_account=1", env.APP_ORIGIN).toString());
+    return redirect(new URL("/settings/cloudflare?tenant_id=" + encodeURIComponent(pending.tenant_id) + "&select_account=1", env.APP_ORIGIN).toString());
   } catch { return redirect(failure); }
 }
 
