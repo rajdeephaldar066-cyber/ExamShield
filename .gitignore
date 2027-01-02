@@ -13,3 +13,8 @@ frontend/.env.local
 backend/*.sqlite3
 backend/*.sqlite3-wal
 backend/*.sqlite3-shm
+
+# Cloudflare local development secrets (keep example templates tracked)
+**/.dev.vars
+**/.dev.vars.*
+!**/.dev.vars.example
