@@ -76,3 +76,32 @@ jobs:
         run: |
           npx wrangler d1 migrations apply examshield-control-plane --local
           npx wrangler d1 migrations apply examshield-control-plane --local
+
+  tenant-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install tenant Worker dependencies
+        working-directory: ./cloudflare/tenant-worker
+        run: npm install --no-audit --no-fund
+
+      - name: Type-check tenant Worker
+        working-directory: ./cloudflare/tenant-worker
+        run: npm run typecheck
+
+      - name: Test tenant Worker
+        working-directory: ./cloudflare/tenant-worker
+        run: npm test
+
+      - name: Apply tenant D1 migration locally
+        working-directory: ./cloudflare/tenant-worker
+        run: |
+          npx wrangler d1 migrations apply examshield-tenant --local
+          npx wrangler d1 migrations apply examshield-tenant --local
