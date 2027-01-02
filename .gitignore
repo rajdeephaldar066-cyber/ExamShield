@@ -18,3 +18,4 @@ backend/*.sqlite3-shm
 **/.dev.vars
 **/.dev.vars.*
 !**/.dev.vars.example
+**/.secrets.generated.json
