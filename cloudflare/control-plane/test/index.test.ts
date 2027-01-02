@@ -221,12 +221,12 @@ describe("ExamShield BYOC control plane", () => {
     const allowed = await app.fetch(
       new Request("https://control.example/api/anything", {
         method: "OPTIONS",
-        headers: { Origin: "https://examshield.example" },
+        headers: { Origin: "https://app.examshield.example" },
       }),
       env,
     );
     expect(allowed.status).toBe(204);
-    expect(allowed.headers.get("access-control-allow-origin")).toBe("https://examshield.example");
+    expect(allowed.headers.get("access-control-allow-origin")).toBe("https://app.examshield.example");
 
     const denied = await app.fetch(
       new Request("https://control.example/api/anything", {
@@ -249,7 +249,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const response = await app.fetch(
       new Request("https://control.example/api/auth/google/start?return_to=%2Fteacher%2Fdashboard", {
-        headers: { Origin: "https://examshield.example" },
+        headers: { Origin: "https://app.examshield.example" },
       }),
       env,
     );
@@ -314,7 +314,7 @@ describe("ExamShield BYOC control plane", () => {
       {
         method: "POST",
         headers: {
-          Origin: "https://examshield.example",
+          Origin: "https://app.examshield.example",
           Cookie: "__Host-examshield_session=" + sessionToken,
           "content-type": "application/json",
           Authorization: "Bearer browser-supplied-value-must-not-pass",
@@ -389,7 +389,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const response = await app.fetch(new Request(
       "https://control.example/api/tenants/" + tenantId + "/proxy/api/v1/exam/exam_public",
-      { headers: { Origin: "https://examshield.example" } },
+      { headers: { Origin: "https://app.examshield.example" } },
     ), env);
 
     expect(response.status).toBe(200);
@@ -489,7 +489,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const start = await app.fetch(
       new Request("https://control.example/api/auth/google/start?return_to=%2Fteacher%2Fdashboard", {
-        headers: { Origin: "https://examshield.example" },
+        headers: { Origin: "https://app.examshield.example" },
       }),
       env,
     );
@@ -533,7 +533,7 @@ describe("ExamShield BYOC control plane", () => {
       env,
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("location")).toBe("https://examshield.example/teacher/dashboard");
+    expect(callback.headers.get("location")).toBe("https://app.examshield.example/teacher/dashboard");
 
     const setCookies = callback.headers.get("set-cookie") || "";
     expect(setCookies).toContain("HttpOnly");
@@ -563,7 +563,7 @@ describe("ExamShield BYOC control plane", () => {
       new Request("https://control.example/api/auth/logout", {
         method: "POST",
         headers: {
-          Origin: "https://examshield.example",
+          Origin: "https://app.examshield.example",
           Cookie: `__Host-examshield_session=${sessionToken}`,
         },
       }),
@@ -718,7 +718,7 @@ describe("ExamShield BYOC control plane", () => {
     expect(list.status).toBe(401);
     const create = await app.fetch(new Request("https://control.example/api/tenants", {
       method: "POST",
-      headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+      headers: { Origin: "https://app.examshield.example", "content-type": "application/json" },
       body: JSON.stringify({ type: "personal" }),
     }), env);
     expect(create.status).toBe(401);
@@ -733,7 +733,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(new Request("https://control.example/api/tenants", {
       method: "POST",
       headers: {
-        Origin: "https://examshield.example",
+        Origin: "https://app.examshield.example",
         Cookie: "__Host-examshield_session=" + sessionToken,
         "content-type": "application/json",
       },
@@ -764,7 +764,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(new Request("https://control.example/api/tenants", {
       method: "POST",
       headers: {
-        Origin: "https://examshield.example",
+        Origin: "https://app.examshield.example",
         Cookie: "__Host-examshield_session=" + sessionToken,
         "content-type": "application/json",
       },
@@ -779,7 +779,7 @@ describe("ExamShield BYOC control plane", () => {
     const env = makeEnv();
     const create = await app.fetch(new Request("https://control.example/api/tenants/12345678-1234-1234-1234-123456789abc/invitations", {
       method: "POST",
-      headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+      headers: { Origin: "https://app.examshield.example", "content-type": "application/json" },
       body: JSON.stringify({}),
     }), env);
     expect(create.status).toBe(401);
@@ -795,7 +795,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(new Request("https://control.example/api/invitations/redeem", {
       method: "POST",
       headers: {
-        Origin: "https://examshield.example",
+        Origin: "https://app.examshield.example",
         Cookie: "__Host-examshield_session=" + sessionToken,
         "content-type": "application/json",
       },
@@ -823,7 +823,7 @@ describe("ExamShield BYOC control plane", () => {
       new Request("https://control.example/api/cloudflare/oauth/start", {
         method: "POST",
         headers: {
-          Origin: "https://examshield.example",
+          Origin: "https://app.examshield.example",
           Cookie: "__Host-examshield_session=" + sessionToken,
           "content-type": "application/json",
         },
@@ -851,7 +851,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(
       new Request("https://control.example/api/cloudflare/oauth/start", {
         method: "POST",
-        headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+        headers: { Origin: "https://app.examshield.example", "content-type": "application/json" },
         body: JSON.stringify({ tenantId: "12345678-1234-1234-1234-123456789abc" }),
       }),
       env,
