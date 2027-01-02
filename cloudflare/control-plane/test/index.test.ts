@@ -19,7 +19,7 @@ type UserRow = {
   display_name: string;
   avatar_url: string | null;
 };
-type SessionRow = { user_id: string; expires_at: number };
+type SessionRow = { user_id: string; expires_at: number; device_hash?: string | null };
 
 function makeDatabase() {
   const states = new Map<string, StateRow>();
@@ -40,6 +40,21 @@ function makeDatabase() {
         },
         async first<T>() {
           if (sql.includes("SELECT 1 AS ok")) return { ok: 1 } as T;
+          if (sql.includes("INSERT INTO app_sessions") && sql.includes("RETURNING session_hash")) {
+            const [hash, userId, createdAt, expiresAt, lastSeenAt, deviceHash, countUserId, now, excludedDeviceHash] =
+              values as [string, string, number, number, number, string, string, number, string];
+            const otherActiveDevices = [...sessions.values()].filter((session) =>
+              session.user_id === countUserId &&
+              session.expires_at > now &&
+              (session.device_hash == null || session.device_hash !== excludedDeviceHash)
+            ).length;
+            if (otherActiveDevices >= 2) return null;
+            for (const [existingHash, session] of sessions) {
+              if (session.user_id === userId && session.device_hash === deviceHash) sessions.delete(existingHash);
+            }
+            sessions.set(hash, { user_id: userId, expires_at: expiresAt, device_hash: deviceHash });
+            return { session_hash: hash } as T;
+          }
           if (sql.includes("SELECT user_id FROM app_sessions")) {
             const [hash, now] = values as [string, number];
             const session = sessions.get(hash);
@@ -304,6 +319,9 @@ describe("ExamShield BYOC control plane", () => {
     const nonce = authorization.searchParams.get("nonce")!;
     const stateCookie = start.headers.get("set-cookie")!.split(";")[0];
     const bindingCookie = stateCookie.slice(stateCookie.indexOf("=") + 1);
+    const deviceMatch = start.headers.get("set-cookie")!.match(/__Host-examshield_device=([^;,]+)/);
+    expect(deviceMatch).toBeTruthy();
+    const deviceCookie = deviceMatch![1];
     const [browserBinding, codeVerifier] = bindingCookie.split(".");
     const challengeDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
     expect(authorization.searchParams.get("code_challenge")).toBe(base64Url(new Uint8Array(challengeDigest)));
@@ -331,7 +349,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const callback = await app.fetch(
       new Request(`https://control.example/api/auth/google/callback?code=one-time-code&state=${encodeURIComponent(state)}`, {
-        headers: { Cookie: `__Host-examshield_oidc=${bindingCookie}` },
+        headers: { Cookie: `__Host-examshield_oidc=${bindingCookie}; __Host-examshield_device=${deviceCookie}` },
       }),
       env,
     );
