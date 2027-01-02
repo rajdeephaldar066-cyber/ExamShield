@@ -686,6 +686,7 @@ describe("ExamShield BYOC control plane", () => {
       type: "institution",
       name: "Northstar School",
       owner: "admin-user",
+      status: "active",
     });
     expect(db.memberships.get(payload.workspace.id + ":admin-user")).toBe("institution_admin");
     expect(db.writes).toEqual(["tenant", "membership", "deployment", "audit"]);
