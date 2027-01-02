@@ -6,12 +6,14 @@ const configUrl = new URL("../vercel.json", import.meta.url);
 const config = JSON.parse(await readFile(configUrl, "utf8"));
 
 test("Vercel gateway proxies only API routes to the configured control plane", () => {
-  assert.equal(config.routes.length, 1);
-  const [route] = config.routes;
-  assert.equal(route.src, "^/api/(.*)$");
-  assert.equal(route.dest, "${CONTROL_PLANE_ORIGIN}/api/$1");
-  assert.deepEqual(route.env, ["CONTROL_PLANE_ORIGIN"]);
-  assert.equal(route.headers["cache-control"], "no-store");
+  assert.equal(config.routes.length, 2);
+  const [apiRoute, rootRoute] = config.routes;
+  assert.equal(apiRoute.src, "^/api/(.*)$");
+  assert.equal(apiRoute.dest, "${CONTROL_PLANE_ORIGIN}/api/$1");
+  assert.deepEqual(apiRoute.env, ["CONTROL_PLANE_ORIGIN"]);
+  assert.equal(apiRoute.headers["cache-control"], "no-store");
+  assert.equal(rootRoute.src, "^/$");
+  assert.equal(rootRoute.dest, "/index.html");
 });
 
 test("the route does not hardcode a deployment URL or expose a credential", () => {
