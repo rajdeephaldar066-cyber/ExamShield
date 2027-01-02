@@ -77,7 +77,7 @@ marked `Cache-Control: no-store`. These behaviors still require a real
 browser integration test before authentication can be considered production
 ready.
 
-See [the Vercel API gateway deployment guide](VERCEL_API_PROXY.md).
+See [the Vercel API gateway deployment guide](../api-proxy/README.md) and [the central control-plane deployment guide](CONTROL_PLANE_DEPLOYMENT.md).
 
 ## Separate application and API origins
 
