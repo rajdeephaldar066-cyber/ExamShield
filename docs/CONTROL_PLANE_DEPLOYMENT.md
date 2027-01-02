@@ -128,11 +128,20 @@ The control plane requires:
 - `GATEWAY_PUBLIC_KEY`: base64url-encoded raw 32-byte Ed25519 public key that
   matches that private key.
 
-Generate these locally using a cryptographically secure generator. Keep the
-private key and encryption key in a password manager or secure secret store.
-Never paste them into chat, GitHub issues, commits, Pages variables, or a public log.
-The public key is not secret, but it must remain paired with the private key.
-The provisioner verifies the pair before creating any tenant resources.
+Generate the encryption key and matching Ed25519 gateway pair locally
+from `cloudflare/control-plane`:
+
+```bash
+npm run generate:secrets
+```
+
+The script writes `.secrets.generated.json` with file permissions set to
+`0600`, refuses to overwrite an existing key set, and verifies the Ed25519
+pair before writing. The file is ignored by Git. Copy the values to the
+matching Cloudflare Worker variables/secrets, store them securely, and delete
+the local file afterward. Never paste them into chat, GitHub issues, commits,
+Pages variables, or a public log. The public key is not secret, but keep it
+paired with the private key.
 
 ## 5. Add Worker variables and secrets
 
