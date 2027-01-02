@@ -47,9 +47,10 @@ function makeDatabase() {
             const otherActiveDevices = [...sessions.values()].filter((session) =>
               session.user_id === countUserId &&
               session.expires_at > now &&
-              (session.device_hash == null || session.device_hash !== excludedDeviceHash)
+              session.device_hash !== excludedDeviceHash
             ).length;
-            if (otherActiveDevices >= 2) return null;
+            const maxDevices = values[9] as number;
+            if (otherActiveDevices >= maxDevices) return null;
             for (const [existingHash, session] of sessions) {
               if (session.user_id === userId && session.device_hash === deviceHash) sessions.delete(existingHash);
             }
