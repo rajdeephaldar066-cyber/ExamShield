@@ -1,87 +1,121 @@
-# ExamShield API gateway
+# ExamShield API hostname gateway
 
-This is a small Vercel project whose only job is to provide the public API
-hostname and reverse-proxy `/api/*` requests to the central Cloudflare
+This is a Cloudflare Pages project whose only dynamic route is a fixed-purpose
+reverse proxy from the public API hostname to the central ExamShield
 control-plane Worker.
 
-It does not contain authentication logic, tenant data, OAuth credentials or
-Cloudflare API tokens. Those remain in the Cloudflare control plane.
+It contains no authentication logic, tenant data, OAuth credentials, D1
+credentials, token-encryption keys or gateway signing keys. Those remain in
+the central Cloudflare control-plane Worker.
 
 ## Public hostname
 
-The intended production URL is:
-
 `https://api.examshield.run.place`
 
-DNS Exit remains authoritative for `examshield.run.place`. Do not change its
-nameservers.
+The project uses Cloudflare Pages, not Cloudflare Workers Custom Domains.
+Cloudflare Pages supports a custom **subdomain** with an external DNS provider;
+the parent domain does not need to be onboarded as a Cloudflare zone. DNS Exit
+remains authoritative.
 
-## Vercel project setup
+## Create the Pages project
 
-1. Import this repository as a **separate Vercel project**.
-2. Set the project Root Directory to `api-proxy`.
-3. Select the **Other** framework preset; no build command or dependencies are
-   required.
-4. Set the project's Production Branch to `feat/vercel-api-proxy` while this
-   work remains in draft PRs. After the backend changes are reviewed and merged,
-   change the Production Branch to the chosen stable branch.
-5. In Project Settings → Environment Variables, add
-   `CONTROL_PLANE_ORIGIN` for the Production environment. Its value must be
-   the exact HTTPS origin of the deployed control-plane Worker, for example
-   `https://examshield-control-plane.<account-subdomain>.workers.dev`.
-   Do not add a path, trailing slash, query string or secret to this variable.
-6. Add `api.examshield.run.place` under Project Settings → Domains.
-7. Copy the exact DNS record Vercel displays for that hostname. In DNS Exit,
-   create an Alias/CNAME record with host `api` and that exact target. Keep the
-   existing DNS Exit nameservers and all existing records unchanged.
-8. Wait for Vercel to verify the domain and provision HTTPS. The public API
-   origin is then `https://api.examshield.run.place`.
+1. In Cloudflare Dashboard, open **Workers & Pages** and create a Pages
+   application connected to this GitHub repository.
+2. Use the repository root directory `api-proxy`.
+3. Set the production branch to `feat/vercel-api-proxy` while PR #4 remains
+   under review. After the PR is merged, switch to the stable branch.
+4. Set the build command to empty / no build command.
+5. Set the build output directory to `public`.
+6. Deploy the project. The `functions/api/[[path]].js` file is detected by
+   Pages Functions; the `public/_routes.json` file restricts invocation to
+   `/api/*`, leaving the static landing page on the unlimited static asset
+   path.
+7. Choose a project name such as `examshield-api-gateway`. Cloudflare will
+   provide a hostname ending in `.pages.dev`.
 
-Vercel may also request a TXT ownership-verification record. Add it exactly as
-shown in the Vercel dashboard if required. Do not guess a generic CNAME target;
-use the project-specific value Vercel displays.
+## Attach the real hostname
 
-## Routing and request handling
+1. In the Pages project, open **Custom domains** and add
+   `api.examshield.run.place`.
+2. Follow the Pages dashboard's domain activation flow. Because this is a
+   subdomain, you do not need to add `examshield.run.place` as a Cloudflare
+   zone or change DNS Exit nameservers.
+3. In DNS Exit, create an Alias/CNAME record:
+   - Host: `api`
+   - Points to: the exact Pages hostname shown by Cloudflare, for example
+     `examshield-api-gateway.pages.dev`
+4. Keep the existing `app` record and DNS Exit nameservers unchanged.
+5. Wait until the Pages Custom Domains screen reports the hostname active and
+   HTTPS is available.
 
-The Vercel route forwards the original `/api/<path>` and query string to
-`CONTROL_PLANE_ORIGIN/api/<path>`. It is an external-origin reverse proxy,
-not a redirect, so the browser continues to use `api.examshield.run.place`.
+Do not guess the Pages project name or CNAME target. Use the actual hostname
+shown by your Cloudflare Pages project.
 
-The route allows browser request headers and upstream response headers to pass
-through; this is required for the control plane's Origin checks, session
-cookies, OAuth redirects and credentialed CORS. API responses are marked
-`Cache-Control: no-store` so session and OAuth responses are not cached.
+## Configure the upstream Worker
 
-The Cloudflare Worker must still be configured with:
+After the central control-plane Worker has been deployed, open the Pages
+project's **Settings → Variables and Secrets** and add this Production
+environment variable:
 
-- `APP_ORIGIN=https://app.examshield.run.place`
-- `API_ORIGIN=https://api.examshield.run.place`
-- `GOOGLE_REDIRECT_URI=https://api.examshield.run.place/api/auth/google/callback`
-- `CLOUDFLARE_OAUTH_REDIRECT_URI=https://api.examshield.run.place/api/cloudflare/oauth/callback`
-- `GATEWAY_ISSUER=https://api.examshield.run.place`
+`CONTROL_PLANE_ORIGIN`
 
-The two browser origins must both use HTTPS and share the same site so the
-control plane's host-only `__Host-` cookies work with credentialed browser
-requests. Keep `APP_ORIGIN` as the exact frontend origin; it controls CORS and
-post-login redirects. Keep `API_ORIGIN` as the exact public API origin; OAuth
-callback URLs belong to it.
+Set its value to the exact HTTPS origin printed by Wrangler, for example:
 
-## Verification gate
+`https://examshield-control-plane.<account-subdomain>.workers.dev`
 
-After the control-plane Worker is deployed and
-`CONTROL_PLANE_ORIGIN` is set, verify:
+Do not include a path, query, fragment or trailing slash. The Function rejects
+non-HTTPS origins, arbitrary hosts and any value that is not a plain
+`.workers.dev` origin. This prevents the endpoint from becoming an open
+proxy.
+
+Redeploy the Pages project after setting or changing the variable so the
+Production Function receives the updated environment.
+
+## Request behavior and security
+
+- Only `/api/*` invokes the Function; static paths are not sent through the
+  proxy.
+- The upstream destination is selected only by the Pages environment variable,
+  never by a query parameter, request header or browser-supplied URL.
+- Request method, path, query string, body, cookies and browser `Origin`
+  are forwarded to the central Worker.
+- Redirects are not followed inside the Function. This is required so Google
+  and Cloudflare OAuth `302 Location` responses reach the browser unchanged.
+- Upstream responses are returned directly, preserving status, CORS headers,
+  `Location` and multiple `Set-Cookie` headers.
+- The Function disables caching on its upstream fetch. The central Worker
+  supplies its own response cache policy.
+
+## Free-plan limits
+
+Pages Functions use the Cloudflare Workers request quota. On Workers Free,
+the account has 100,000 Worker requests per day, shared between Pages
+Functions and other Workers in the account. Static asset requests are free and
+unlimited when excluded by `_routes.json`. Monitor account usage as ExamShield
+traffic grows.
+
+## Verification after the control plane is deployed
 
 ```bash
 curl -i https://api.examshield.run.place/api/health
 ```
 
-Expected response from a correctly configured control plane:
+Expected response from a configured control plane:
 
 - HTTP 200
-- JSON service name `examshield-control-plane`
+- `service: examshield-control-plane`
 - `database: reachable`
 
-Before enabling real sign-in, test the browser cookie round-trip, Google OAuth
-callback, Cloudflare OAuth callback, CORS preflight and redirect handling through
-the public hostname. A successful `/api/health` response alone is not enough
-to declare authentication production-ready.
+Then test in a real browser that:
+
+1. A credentialed request from `https://app.examshield.run.place` reaches the
+   control plane and passes exact-origin CORS.
+2. The API-host-only `__Host-examshield_session` and device cookies are set
+   and sent on later API calls.
+3. Logout clears the server-side session.
+4. Google OAuth and Cloudflare OAuth redirects and callbacks return through
+   the public API hostname with cookies preserved.
+5. A non-allowed Origin is still rejected by the control plane.
+
+A successful health request alone is not sufficient to declare authentication
+production-ready.
