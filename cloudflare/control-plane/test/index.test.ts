@@ -836,7 +836,7 @@ describe("ExamShield BYOC control plane", () => {
     expect(authorization.origin).toBe("https://dash.cloudflare.com");
     expect(authorization.pathname).toBe("/oauth2/auth");
     expect(authorization.searchParams.get("client_id")).toBe("cf-client-id");
-    expect(authorization.searchParams.get("redirect_uri")).toBe(env.CLOUDFLARE_OAUTH_REDIRECT_URI);
+    expect(authorization.searchParams.get("redirect_uri")).toBe("https://api.examshield.example/api/cloudflare/oauth/callback");
     expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
     expect(authorization.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(db.cloudflareStates.size).toBe(1);
