@@ -284,6 +284,50 @@ describe("BYOC tenant provisioning", () => {
     expect(cloudflareRequests.length).toBe(repeatedFetchCount);
   });
 
+
+  it("rejects mismatched gateway keys before provisioning resources", async () => {
+    const encryptionKey = new Uint8Array(32).fill(7);
+    const accessCiphertext = await encryptForTest("mock-cloudflare-access-token", encryptionKey);
+    const signingPair = await crypto.subtle.generateKey({ name: "Ed25519" } as AlgorithmIdentifier, true, ["sign", "verify"]) as CryptoKeyPair;
+    const unrelatedPair = await crypto.subtle.generateKey({ name: "Ed25519" } as AlgorithmIdentifier, true, ["sign", "verify"]) as CryptoKeyPair;
+    const gatewayPrivateKey = base64Url(new Uint8Array(await crypto.subtle.exportKey("pkcs8", signingPair.privateKey)));
+    const unrelatedPublicKey = base64Url(new Uint8Array(await crypto.subtle.exportKey("raw", unrelatedPair.publicKey)));
+    const db = makeProvisioningDatabase(
+      await digest(sessionToken),
+      accessCiphertext,
+      Math.floor(Date.now() / 1000) + 3600,
+    );
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await app.fetch(new Request(
+      "https://api.examshield.example/api/tenants/" + tenantId + "/provision",
+      {
+        method: "POST",
+        headers: {
+          Origin: "https://examshield.example",
+          Cookie: "__Host-examshield_session=" + sessionToken,
+        },
+      },
+    ), {
+      APP_ORIGIN: "https://examshield.example",
+      DB: db.DB,
+      GATEWAY_ISSUER: "https://api.examshield.example",
+      GATEWAY_PRIVATE_KEY: gatewayPrivateKey,
+      GATEWAY_PUBLIC_KEY: unrelatedPublicKey,
+      CLOUDFLARE_OAUTH_CLIENT_ID: "client-id",
+      CLOUDFLARE_OAUTH_CLIENT_SECRET: "client-secret",
+      CLOUDFLARE_TOKEN_ENCRYPTION_KEY: base64Url(encryptionKey),
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: "gateway_key_pair_mismatch" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(db.state.d1DatabaseId).toBeNull();
+    expect(db.state.cloudflareWorkerId).toBeNull();
+    expect(db.state.provisioningAttempts).toBe(0);
+  });
+
   it("rejects a teacher role before making Cloudflare API requests", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
