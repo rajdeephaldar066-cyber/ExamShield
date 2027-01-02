@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "routes": [
+    {
+      "src": "^/api/(.*)$",
+      "dest": "${CONTROL_PLANE_ORIGIN}/api/$1",
+      "env": ["CONTROL_PLANE_ORIGIN"],
+      "headers": {
+        "cache-control": "no-store"
+      }
+    }
+  ]
+}
