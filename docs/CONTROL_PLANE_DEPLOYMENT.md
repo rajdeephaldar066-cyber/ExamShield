@@ -11,8 +11,8 @@ Public origins:
 - API proxy hostname: `https://api.examshield.run.place`
 - Control-plane origin: the `workers.dev` URL printed by Wrangler after deploy
 
-The Vercel project at `api-proxy/` forwards the public API hostname to the
-control-plane Worker. See [the API proxy guide](../api-proxy/README.md) and
+The Cloudflare Pages project at `api-proxy/` forwards the public API hostname to the
+control-plane Worker. See [the API gateway guide](../api-proxy/README.md) and
 [deployment origins](DEPLOYMENT_ORIGINS.md).
 
 ## 0. Preconditions
@@ -21,17 +21,20 @@ Before creating the backend resources:
 
 1. Confirm the corrected GitHub Pages build is deployed and serves
    `/_next/...` asset URLs rather than `/ExamShield/_next/...`.
-2. Create/import the separate Vercel project from this repository with root
-   directory `api-proxy`. Attach `api.examshield.run.place` and add the exact
-   DNS records Vercel requests to DNS Exit. The API hostname must have valid
-   HTTPS before production OAuth is enabled.
+2. Create the Cloudflare Pages project from this repository with root directory
+   `api-proxy`, build output `public`, and no build command. Add
+   `api.examshield.run.place` under Pages → Custom domains, then create the
+   exact `api` Alias/CNAME to the project's `.pages.dev` hostname in DNS Exit.
+   The API hostname must have valid HTTPS before production OAuth is enabled.
 3. Sign in to the Cloudflare account that will own the central control plane.
    This is the ExamShield operator account, not a teacher/institution tenant
    account. Install/use the Wrangler version in
    `cloudflare/control-plane/package.json`.
 
 Do not change DNS Exit nameservers. Do not point the API hostname directly at
-`workers.dev`; Vercel is the public reverse proxy.
+`workers.dev`; Cloudflare Pages is the public gateway. This is a Pages custom
+subdomain, not a Workers Custom Domain, so the delegated parent domain does not
+need to be an active Cloudflare zone.
 
 ## 1. Create the central metadata database
 
@@ -69,7 +72,7 @@ The tracked `wrangler.toml` now contains the intended production values:
 | `CLOUDFLARE_OAUTH_REDIRECT_URI` | `https://api.examshield.run.place/api/cloudflare/oauth/callback` |
 | `GATEWAY_ISSUER` | `https://api.examshield.run.place` |
 
-The API hostname can be pointed at Vercel before the control plane exists; its
+The API hostname can be pointed at Cloudflare Pages before the control plane exists; its
 health route will become useful after the Worker is deployed and
 `CONTROL_PLANE_ORIGIN` is configured in Vercel.
 
@@ -94,7 +97,7 @@ exact authorized redirect URI:
 
 Configure the OAuth consent screen and authorized domain as required by
 Google. The client ID is a Worker variable; its client secret is a Worker
-secret. Keep the client secret out of Git and out of Vercel.
+secret. Keep the client secret out of Git and out of the Pages project.
 
 ### Cloudflare OAuth
 
@@ -127,7 +130,7 @@ The control plane requires:
 
 Generate these locally using a cryptographically secure generator. Keep the
 private key and encryption key in a password manager or secure secret store.
-Never paste them into chat, GitHub issues, commits, Vercel, or a public log.
+Never paste them into chat, GitHub issues, commits, Pages variables, or a public log.
 The public key is not secret, but it must remain paired with the private key.
 The provisioner verifies the pair before creating any tenant resources.
 
@@ -196,15 +199,16 @@ Worker has the exact values before starting real OAuth flows.
 Adding or changing a secret creates a new Worker version. After configuring
 the required variables/secrets, verify the latest deployment is healthy.
 
-## 8. Connect Vercel to the deployed Worker
+## 8. Connect Cloudflare Pages to the deployed Worker
 
 Wrangler prints the central Worker URL, usually:
 
 `https://examshield-control-plane.<account-subdomain>.workers.dev`
 
-In Vercel Project Settings → Environment Variables, set Production
-`CONTROL_PLANE_ORIGIN` to that exact HTTPS origin, without a path or trailing
-slash. Redeploy the Vercel project after adding the variable.
+In the Pages project, open Settings → Variables and Secrets and set the
+Production `CONTROL_PLANE_ORIGIN` variable to that exact HTTPS origin,
+without a path or trailing slash. Redeploy the Pages project after adding the
+variable.
 
 Then test:
 
