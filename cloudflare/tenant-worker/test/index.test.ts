@@ -275,6 +275,11 @@ function base64Url(value: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+async function sha256ForTest(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function encodeJson(value: unknown): string {
   return base64Url(new TextEncoder().encode(JSON.stringify(value)));
 }
@@ -377,6 +382,135 @@ describe("ExamShield tenant Worker", () => {
     const replay = await app.fetch(request(), env);
     expect(replay.status).toBe(401);
     expect(db.exams.size).toBe(1);
+  });
+
+  it("admits one student per code, resumes the same browser, and enforces the server-side capacity", async () => {
+    const db = makeDatabase();
+    const examId = "exam_admission";
+    db.exams.set(examId, {
+      exam_id: examId, title: "Admission test", time_limit_minutes: 30,
+      max_students: 1, status: "open", created_by_user_id: "teacher-user-1", created_at: 100,
+    });
+    const code = "ABCD2345EF";
+    const codeHash = await sha256ForTest(code);
+    db.codes.push({ exam_id: examId, code_hash: codeHash, redeemed_attempt_id: null, created_at: 100 });
+    const env = {
+      DB: db, TENANT_ID: "tenant-1",
+      CONTROL_PLANE_ISSUER: "https://control.examshield.test", GATEWAY_PUBLIC_KEY: "",
+    };
+    const start = (clientId: string, accessCode: string) => app.fetch(new Request(
+      "https://tenant.example/api/v1/exam/" + examId + "/start",
+      {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ student_name: "Student One", client_id: clientId, access_code: accessCode }),
+      },
+    ), env);
+
+    const admitted = await start("browser-client-identity-0001", code);
+    expect(admitted.status).toBe(201);
+    const payload = await admitted.json() as { attempt_id: string; resumed: boolean };
+    expect(payload.resumed).toBe(false);
+    expect(db.attempts.size).toBe(1);
+    expect(db.codes[0].redeemed_attempt_id).toBe(payload.attempt_id);
+
+    const resumed = await start("browser-client-identity-0001", code);
+    expect(resumed.status).toBe(200);
+    expect(await resumed.json()).toMatchObject({ attempt_id: payload.attempt_id, resumed: true });
+    expect(db.attempts.size).toBe(1);
+
+    const reused = await start("different-browser-client-0002", code);
+    expect(reused.status).toBe(409);
+    expect(db.attempts.size).toBe(1);
+
+    const secondCode = "FGHJ2345KM";
+    db.codes.push({
+      exam_id: examId, code_hash: await sha256ForTest(secondCode),
+      redeemed_attempt_id: null, created_at: 100,
+    });
+    const overCapacity = await start("different-browser-client-0003", secondCode);
+    expect(overCapacity.status).toBe(409);
+    expect(await overCapacity.json()).toMatchObject({ error: "This exam has reached its student limit." });
+    expect(db.attempts.size).toBe(1);
+    expect(db.codes[1].redeemed_attempt_id).toBeNull();
+  });
+
+  it("synchronizes answers and calculates an idempotent result on the server", async () => {
+    const db = makeDatabase();
+    const examId = "exam_grading";
+    db.exams.set(examId, {
+      exam_id: examId, title: "Grading test", time_limit_minutes: 30,
+      max_students: 1, status: "open", created_by_user_id: "teacher-user-1", created_at: 100,
+    });
+    db.questions.push(
+      { exam_id: examId, question_id: 1, text: "Name the organelle.", type: "text", options_json: null, correct_answer: "Mitochondrion" },
+      { exam_id: examId, question_id: 2, text: "Explain why.", type: "text", options_json: null, correct_answer: "REVIEW_REQUIRED" },
+    );
+    const code = "QRST2345VW";
+    db.codes.push({
+      exam_id: examId, code_hash: await sha256ForTest(code),
+      redeemed_attempt_id: null, created_at: 100,
+    });
+    const env = {
+      DB: db, TENANT_ID: "tenant-1",
+      CONTROL_PLANE_ISSUER: "https://control.examshield.test", GATEWAY_PUBLIC_KEY: "",
+    };
+    const started = await app.fetch(new Request(
+      "https://tenant.example/api/v1/exam/" + examId + "/start",
+      {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          student_name: "Student Two",
+          client_id: "browser-client-identity-0002",
+          access_code: code,
+        }),
+      },
+    ), env);
+    expect(started.status).toBe(201);
+    const { attempt_id: attemptId } = await started.json() as { attempt_id: string };
+
+    const heartbeat = await app.fetch(new Request(
+      "https://tenant.example/api/v1/exam/" + examId + "/attempt/" + attemptId + "/heartbeat",
+      {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answers: { "1": "Mitochondrion" }, violations: 2 }),
+      },
+    ), env);
+    expect(heartbeat.status).toBe(200);
+    expect(await heartbeat.json()).toMatchObject({ status: "active" });
+
+    const submissionUrl = "https://tenant.example/api/v1/exam/" + examId + "/attempt/" + attemptId + "/submit";
+    const submitBody = JSON.stringify({
+      answers: { "1": "mitochondrion", "2": "A detailed explanation" },
+      violations: 1,
+      score: 999,
+      total: 999,
+      percentage: 100,
+    });
+    const submitted = await app.fetch(new Request(submissionUrl, {
+      method: "POST", headers: { "content-type": "application/json" }, body: submitBody,
+    }), env);
+    expect(submitted.status).toBe(200);
+    const result = await submitted.json() as Record<string, unknown>;
+    expect(result).toMatchObject({
+      attempt_id: attemptId,
+      status: "submitted",
+      questions_attempted: 2,
+      score: 1,
+      correct_answers: 1,
+      wrong_answers: 0,
+      total_gradable: 1,
+      percentage: 100,
+      violations: 2,
+      auto_submitted: false,
+    });
+    expect(db.exams.get(examId)?.status).toBe("completed");
+
+    const repeated = await app.fetch(new Request(submissionUrl, {
+      method: "POST", headers: { "content-type": "application/json" }, body: submitBody,
+    }), env);
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toEqual(result);
+    expect(db.attempts.get(attemptId)?.score).toBe(1);
   });
 
   it("never includes the answer key in the public student exam response", async () => {
