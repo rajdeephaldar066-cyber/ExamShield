@@ -27,7 +27,8 @@ function makeDatabase() {
   const sessions = new Map<string, SessionRow>();
   const memberships = new Map<string, string>();
   const cloudflareStates = new Map<string, { user_id: string; tenant_id: string; verifier_ciphertext: string; expires_at: number }>();
-  const tenants = new Map<string, { type: string; name: string; owner: string }>();
+  const tenants = new Map<string, { type: string; name: string; owner: string; status: string }>();
+  const tenantDeployments = new Map<string, { worker_url: string; provisioning_step: string }>();
   const writes: string[] = [];
 
   const DB = {
@@ -54,6 +55,18 @@ function makeDatabase() {
             }
             sessions.set(hash, { user_id: userId, expires_at: expiresAt, device_hash: deviceHash });
             return { session_hash: hash } as T;
+          }
+          if (sql.includes("SELECT t.status AS tenant_status")) {
+            const [userId, tenantId] = values as [string, string];
+            const tenant = tenants.get(tenantId);
+            const deployment = tenantDeployments.get(tenantId);
+            if (!tenant) return null;
+            return {
+              tenant_status: tenant.status,
+              member_role: userId ? memberships.get(tenantId + ":" + userId) || null : null,
+              worker_url: deployment?.worker_url || null,
+              provisioning_step: deployment?.provisioning_step || null,
+            } as T;
           }
           if (sql.includes("SELECT user_id FROM app_sessions")) {
             const [hash, now] = values as [string, number];
@@ -101,7 +114,7 @@ function makeDatabase() {
             cloudflareStates.set(stateHash, { user_id: userId, tenant_id: tenantId, verifier_ciphertext: verifierCiphertext, expires_at: expiresAt });
           } else if (sql.includes("INSERT INTO tenants")) {
             const [tenantId, type, name, owner] = values as [string, string, string, string, number, number];
-            tenants.set(tenantId, { type, name, owner });
+            tenants.set(tenantId, { type, name, owner, status: "active" });
             writes.push("tenant");
           } else if (sql.includes("INSERT INTO tenant_memberships")) {
             const [tenantId, userId, role] = values as [string, string, string, number, number];
@@ -143,6 +156,7 @@ function makeDatabase() {
     memberships,
     cloudflareStates,
     tenants,
+    tenantDeployments,
     writes,
   };
   return DB;
@@ -154,6 +168,8 @@ function makeEnv(overrides: Record<string, unknown> = {}) {
     GOOGLE_CLIENT_ID: "test-client-id.apps.googleusercontent.com",
     GOOGLE_CLIENT_SECRET: "test-client-secret",
     GOOGLE_REDIRECT_URI: "https://examshield.example/api/auth/google/callback",
+    GATEWAY_ISSUER: "https://control.examshield.test",
+    GATEWAY_PRIVATE_KEY: "",
     DB: makeDatabase(),
     ...overrides,
   };
@@ -248,6 +264,104 @@ describe("ExamShield BYOC control plane", () => {
     expect(response.headers.get("set-cookie")).toContain("HttpOnly");
     expect(response.headers.get("set-cookie")).toContain("Secure");
     expect(response.headers.get("set-cookie")).toContain("SameSite=Lax");
+  });
+
+  it("proxies teacher requests with a tenant-scoped Ed25519 assertion and no browser credentials", async () => {
+    const database = makeDatabase() as ReturnType<typeof makeDatabase> & {
+      tenantDeployments: Map<string, { worker_url: string; provisioning_step: string }>;
+    };
+    const tenantId = "11111111-2222-4333-8444-555555555555";
+    const userId = "teacher-user-42";
+    const sessionToken = "opaque-test-session-token";
+    const now = Math.floor(Date.now() / 1000);
+    database.tenants.set(tenantId, {
+      type: "personal", name: "Personal workspace", owner: userId, status: "active",
+    });
+    database.memberships.set(tenantId + ":" + userId, "owner");
+    database.tenantDeployments.set(tenantId, {
+      worker_url: "https://examshield-tenant.example.workers.dev",
+      provisioning_step: "healthy",
+    });
+    database.sessions.set(await digest(sessionToken), {
+      user_id: userId, expires_at: now + 3600,
+    });
+
+    const keyPair = await crypto.subtle.generateKey(
+      { name: "Ed25519" } as AlgorithmIdentifier,
+      true,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const privatePkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", keyPair.privateKey));
+    const publicRaw = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
+    const env = makeEnv({
+      DB: database,
+      GATEWAY_ISSUER: "https://control.examshield.test",
+      GATEWAY_PRIVATE_KEY: base64Url(privatePkcs8),
+    });
+
+    let forwarded: Request | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      forwarded = input instanceof Request ? input : new Request(input);
+      return new Response(JSON.stringify({ created: true }), {
+        status: 201, headers: { "content-type": "application/json" },
+      });
+    }));
+
+    const response = await app.fetch(new Request(
+      "https://control.example/api/tenants/" + tenantId + "/proxy/api/v1/exam/create",
+      {
+        method: "POST",
+        headers: {
+          Origin: "https://examshield.example",
+          Cookie: "__Host-examshield_session=" + sessionToken,
+          "content-type": "application/json",
+          Authorization: "Bearer browser-supplied-value-must-not-pass",
+        },
+        body: JSON.stringify({ title: "Test exam" }),
+      },
+    ), env);
+
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ created: true });
+    expect(forwarded).toBeTruthy();
+    const upstream = forwarded as Request;
+    expect(upstream.url).toBe("https://examshield-tenant.example.workers.dev/api/v1/exam/create");
+    expect(upstream.headers.get("cookie")).toBeNull();
+    expect(upstream.headers.get("authorization")).toMatch(/^Bearer /);
+    expect(upstream.headers.get("authorization")).not.toContain("browser-supplied-value-must-not-pass");
+    expect(await upstream.text()).toBe(JSON.stringify({ title: "Test exam" }));
+
+    const token = upstream.headers.get("authorization")!.slice(7);
+    const [headerPart, claimsPart, signaturePart] = token.split(".");
+    const decode = (part: string) => {
+      const normalized = part.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
+      const binary = atob(padded);
+      return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    };
+    const header = JSON.parse(new TextDecoder().decode(decode(headerPart)));
+    const claims = JSON.parse(new TextDecoder().decode(decode(claimsPart)));
+    const verifyKey = await crypto.subtle.importKey(
+      "raw", publicRaw.buffer as ArrayBuffer, { name: "Ed25519" } as AlgorithmIdentifier,
+      false, ["verify"],
+    );
+    const valid = await crypto.subtle.verify(
+      { name: "Ed25519" } as AlgorithmIdentifier,
+      verifyKey,
+      decode(signaturePart).buffer as ArrayBuffer,
+      new TextEncoder().encode(headerPart + "." + claimsPart).buffer as ArrayBuffer,
+    );
+    expect(valid).toBe(true);
+    expect(header).toEqual({ alg: "EdDSA", typ: "JWT" });
+    expect(claims).toMatchObject({
+      iss: "https://control.examshield.test",
+      aud: "examshield-tenant:" + tenantId,
+      sub: userId,
+      tenant_id: tenantId,
+      role: "owner",
+    });
+    expect(claims.exp - claims.iat).toBe(60);
+    expect(claims.jti).toMatch(/^[A-Za-z0-9_-]{32}$/);
   });
 
   it("refuses an off-origin or malformed Google callback configuration", async () => {
