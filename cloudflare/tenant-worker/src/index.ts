@@ -639,7 +639,7 @@ async function finalizeExpiredAttempts(examId: string, env: Env, forceClose = fa
       const parsed = JSON.parse(row.answers_json || "{}");
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) answers = parsed;
     } catch { /* corrupt autosave is finalized as unanswered */ }
-    await finalizeAttempt(examId, row.attempt_id, answers, row.violations, true, env);
+    await finalizeAttempt(examId, row.attempt_id, answers, row.violations, true, env, forceClose);
   }
 }
 
