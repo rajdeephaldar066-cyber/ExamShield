@@ -165,10 +165,11 @@ function makeDatabase() {
 
 function makeEnv(overrides: Record<string, unknown> = {}) {
   return {
-    APP_ORIGIN: "https://examshield.example",
+    APP_ORIGIN: "https://app.examshield.example",
+    API_ORIGIN: "https://api.examshield.example",
     GOOGLE_CLIENT_ID: "test-client-id.apps.googleusercontent.com",
     GOOGLE_CLIENT_SECRET: "test-client-secret",
-    GOOGLE_REDIRECT_URI: "https://examshield.example/api/auth/google/callback",
+    GOOGLE_REDIRECT_URI: "https://api.examshield.example/api/auth/google/callback",
     GATEWAY_ISSUER: "https://control.examshield.test",
     GATEWAY_PRIVATE_KEY: "",
     DB: makeDatabase(),
@@ -422,6 +423,20 @@ describe("ExamShield BYOC control plane", () => {
     );
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ error: "Google sign-in is not configured correctly." });
+  });
+
+  it("requires Google OAuth callbacks to use the public API origin", async () => {
+    const env = makeEnv({
+      GOOGLE_REDIRECT_URI: "https://app.examshield.example/api/auth/google/callback",
+    });
+    const response = await app.fetch(
+      new Request("https://control.example/api/auth/google/start"),
+      env,
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      error: "Google sign-in is not configured correctly.",
+    });
   });
 
   it("rejects a callback without the browser binding and consumes no identity", async () => {
@@ -795,7 +810,7 @@ describe("ExamShield BYOC control plane", () => {
     const env = makeEnv({
       CLOUDFLARE_OAUTH_CLIENT_ID: "cf-client-id",
       CLOUDFLARE_OAUTH_CLIENT_SECRET: "cf-client-secret",
-      CLOUDFLARE_OAUTH_REDIRECT_URI: "https://examshield.example/api/cloudflare/oauth/callback",
+      CLOUDFLARE_OAUTH_REDIRECT_URI: "https://api.examshield.example/api/cloudflare/oauth/callback",
       CLOUDFLARE_OAUTH_SCOPES: "account.read workers-platform.write",
       CLOUDFLARE_TOKEN_ENCRYPTION_KEY: key,
     });
@@ -821,6 +836,7 @@ describe("ExamShield BYOC control plane", () => {
     expect(authorization.origin).toBe("https://dash.cloudflare.com");
     expect(authorization.pathname).toBe("/oauth2/auth");
     expect(authorization.searchParams.get("client_id")).toBe("cf-client-id");
+    expect(authorization.searchParams.get("redirect_uri")).toBe(env.CLOUDFLARE_OAUTH_REDIRECT_URI);
     expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
     expect(authorization.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(db.cloudflareStates.size).toBe(1);
