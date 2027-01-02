@@ -393,6 +393,7 @@ async function finalizeAttempt(
   violations: number,
   autoSubmitted: boolean,
   env: Env,
+  allowClosedExam = false,
 ): Promise<AttemptRow | null> {
   const current = await fetchAttempt(examId, attemptId, env);
   if (!current) return null;
@@ -402,12 +403,13 @@ async function finalizeAttempt(
   const grade = gradeAnswers(questions, inputAnswers);
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare(
-    "UPDATE attempts SET status = 'submitted', answers_json = ?, questions_attempted = ?, violations = ?, score = ?, total_gradable = ?, correct_answers = ?, wrong_answers = ?, percentage = ?, auto_submitted = ?, submitted_at = ?, last_seen_at = ? WHERE attempt_id = ? AND exam_id = ? AND status = 'active'",
+    "UPDATE attempts SET status = 'submitted', answers_json = ?, questions_attempted = ?, violations = ?, score = ?, total_gradable = ?, correct_answers = ?, wrong_answers = ?, percentage = ?, auto_submitted = ?, submitted_at = ?, last_seen_at = ? WHERE attempt_id = ? AND exam_id = ? AND status = 'active' AND (? = 1 OR EXISTS (SELECT 1 FROM exams WHERE exam_id = ? AND status = 'open'))",
   ).bind(
     JSON.stringify(grade.answers), grade.questions_attempted,
     Math.max(current.violations, violations), grade.score, grade.total_gradable,
     grade.correct_answers, grade.wrong_answers, grade.percentage,
     autoSubmitted ? 1 : 0, now, now, attemptId, examId,
+    allowClosedExam ? 1 : 0, examId,
   ).run();
 
   const updated = await fetchAttempt(examId, attemptId, env);
@@ -443,7 +445,7 @@ async function startStudentAttempt(examId: string, request: Request, env: Env): 
     if (existing.expires_at <= Math.floor(Date.now() / 1000) || exam.status === "ended" || exam.status === "completed") {
       const result = await finalizeAttempt(
         examId, existing.attempt_id, JSON.parse(existing.answers_json || "{}"),
-        existing.violations, true, env,
+        existing.violations, true, env, exam.status !== "open",
       );
       return json({ status: "submitted", result: result ? attemptResult(result) : null });
     }
@@ -479,7 +481,7 @@ async function startStudentAttempt(examId: string, request: Request, env: Env): 
         "INSERT INTO attempts (attempt_id, exam_id, student_name, client_id_hash, status, started_at, expires_at, last_seen_at, student_code_hash) SELECT ?, ?, ?, ?, 'active', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM student_codes WHERE exam_id = ? AND code_hash = ? AND redeemed_attempt_id = ?)",
       ).bind(attemptId, examId, payload.student_name, clientHash, now, expiresAt, now, codeHash, examId, codeHash, attemptId),
     ]);
-    const reserved = Array.isArray(results[0]?.results) && results[0].results.length === 1;
+    const reserved = Number(results[0]?.meta?.changes || 0) === 1;
     const inserted = Number(results[1]?.meta?.changes || 0) === 1;
     if (!reserved || !inserted) {
       const code = await env.DB.prepare(
@@ -553,7 +555,10 @@ async function studentHeartbeat(examId: string, attemptId: string, request: Requ
     const violations = attempt.expires_at <= now && exam?.status === "open"
       ? Math.max(attempt.violations, payload.violations)
       : attempt.violations;
-    const result = await finalizeAttempt(examId, attemptId, answers, violations, true, env);
+    const result = await finalizeAttempt(
+      examId, attemptId, answers, violations, true, env,
+      exam?.status !== "open",
+    );
     return json({ status: "submitted", result: result ? attemptResult(result) : null });
   }
 
@@ -599,9 +604,25 @@ async function submitStudentAttempt(examId: string, attemptId: string, request: 
   const ended = exam?.status !== "open";
   const result = await finalizeAttempt(
     examId, attemptId, payload.answers, Math.max(attempt.violations, payload.violations),
-    expired || ended, env,
+    expired || ended, env, ended,
   );
   if (!result) return json({ error: "Unable to finalize this exam attempt." }, 503);
+  if (result.status === "active") {
+    const latestExam = await env.DB.prepare("SELECT status FROM exams WHERE exam_id = ?")
+      .bind(examId).first<{ status: string }>();
+    if (latestExam?.status !== "open") {
+      const latestAttempt = await fetchAttempt(examId, attemptId, env);
+      let savedAnswers: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(latestAttempt?.answers_json || "{}");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) savedAnswers = parsed;
+      } catch { /* close using the last durable answer set */ }
+      const closedResult = await finalizeAttempt(
+        examId, attemptId, savedAnswers, latestAttempt?.violations || 0, true, env, true,
+      );
+      if (closedResult) return json(attemptResult(closedResult));
+    }
+  }
   return json(attemptResult(result));
 }
 
