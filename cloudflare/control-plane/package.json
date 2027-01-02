@@ -1,0 +1,21 @@
+{
+  "name": "examshield-control-plane",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "npm run build:tenant-worker && tsc --noEmit",
+    "test": "npm run build:tenant-worker && vitest run",
+    "dev": "npm run build:tenant-worker && wrangler dev",
+    "db:migrate:local": "wrangler d1 migrations apply examshield-control-plane --local",
+    "db:migrate:remote": "wrangler d1 migrations apply examshield-control-plane --remote",
+    "build:tenant-worker": "node scripts/build-tenant-worker.mjs",
+    "deploy": "npm run build:tenant-worker && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.54.0"
+  }
+}

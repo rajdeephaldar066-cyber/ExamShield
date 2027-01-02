@@ -1,0 +1,19 @@
+{
+  "name": "examshield-tenant-worker",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "wrangler dev",
+    "db:migrate:local": "wrangler d1 migrations apply examshield-tenant --local",
+    "db:migrate:remote": "wrangler d1 migrations apply examshield-tenant --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.54.0"
+  }
+}

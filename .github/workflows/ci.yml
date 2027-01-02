@@ -24,15 +24,32 @@ jobs:
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Build static frontend
+      - name: Build project-site frontend
         working-directory: ./frontend
         env:
           GITHUB_PAGES: "true"
+          GITHUB_PAGES_BASE_PATH: "/ExamShield"
           NEXT_TELEMETRY_DISABLED: "1"
         run: |
           npm ci
           npm audit --audit-level=moderate
           npm run build
+          grep -R -q 'ExamShield/_next/' out --include='*.html'
+
+      - name: Build custom-domain frontend
+        working-directory: ./frontend
+        env:
+          GITHUB_PAGES: "true"
+          GITHUB_PAGES_BASE_PATH: ""
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          rm -rf .next out
+          npm run build
+          grep -R -q '/_next/static/' out --include='*.html'
+          if grep -R -q 'ExamShield/_next/' out --include='*.html'; then
+            echo "Custom-domain build unexpectedly contains the project-site asset prefix."
+            exit 1
+          fi
 
   backend-syntax:
     runs-on: ubuntu-latest
@@ -47,3 +64,65 @@ jobs:
 
       - name: Compile backend modules
         run: python -m compileall -q backend
+
+  byoc-control-plane:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install control-plane dependencies
+        working-directory: ./cloudflare/control-plane
+        run: npm install --no-audit --no-fund
+
+      - name: Generate deployable tenant Worker bundle
+        working-directory: ./cloudflare/control-plane
+        run: npm run build:tenant-worker
+
+      - name: Type-check control-plane Worker
+        working-directory: ./cloudflare/control-plane
+        run: npm run typecheck
+
+      - name: Test control-plane Worker
+        working-directory: ./cloudflare/control-plane
+        run: npm test
+
+      - name: Apply metadata migration locally
+        working-directory: ./cloudflare/control-plane
+        run: |
+          npx wrangler d1 migrations apply examshield-control-plane --local
+          npx wrangler d1 migrations apply examshield-control-plane --local
+
+  tenant-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install tenant Worker dependencies
+        working-directory: ./cloudflare/tenant-worker
+        run: npm install --no-audit --no-fund
+
+      - name: Type-check tenant Worker
+        working-directory: ./cloudflare/tenant-worker
+        run: npm run typecheck
+
+      - name: Test tenant Worker
+        working-directory: ./cloudflare/tenant-worker
+        run: npm test
+
+      - name: Apply tenant D1 migration locally
+        working-directory: ./cloudflare/tenant-worker
+        run: |
+          npx wrangler d1 migrations apply examshield-tenant --local
+          npx wrangler d1 migrations apply examshield-tenant --local

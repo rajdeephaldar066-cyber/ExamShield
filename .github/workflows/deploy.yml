@@ -28,16 +28,20 @@ jobs:
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
+      # Read the configured Pages hostname before building. The output is
+      # "/ExamShield" for the project URL and empty for a custom domain.
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v4
+
       - name: Install and Build Frontend
         working-directory: ./frontend
         env:
           GITHUB_PAGES: "true"
+          GITHUB_PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
         run: |
           npm ci
           npm run build
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v4
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
