@@ -365,6 +365,55 @@ describe("ExamShield BYOC control plane", () => {
     expect(claims.jti).toMatch(/^[A-Za-z0-9_-]{32}$/);
   });
 
+  it("proxies public student routes without forwarding a teacher assertion or browser cookies", async () => {
+    const database = makeDatabase() as ReturnType<typeof makeDatabase> & {
+      tenantDeployments: Map<string, { worker_url: string; provisioning_step: string }>;
+    };
+    const tenantId = "22222222-3333-4444-8555-666666666666";
+    database.tenants.set(tenantId, {
+      type: "institution", name: "Northstar School", owner: "admin-user", status: "active",
+    });
+    database.tenantDeployments.set(tenantId, {
+      worker_url: "https://examshield-tenant.example.workers.dev",
+      provisioning_step: "healthy",
+    });
+    const env = makeEnv({ DB: database });
+    let forwarded: Request | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      forwarded = input instanceof Request ? input : new Request(input);
+      return new Response(JSON.stringify({ exam_id: "exam_public", status: "open" }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    }));
+
+    const response = await app.fetch(new Request(
+      "https://control.example/api/tenants/" + tenantId + "/proxy/api/v1/exam/exam_public",
+      { headers: { Origin: "https://examshield.example" } },
+    ), env);
+
+    expect(response.status).toBe(200);
+    expect(forwarded).toBeTruthy();
+    const upstream = forwarded as unknown as Request;
+    expect(upstream.method).toBe("GET");
+    expect(upstream.headers.get("authorization")).toBeNull();
+    expect(upstream.headers.get("cookie")).toBeNull();
+  });
+
+  it("rejects untrusted origins before looking up or contacting a tenant Worker", async () => {
+    const env = makeEnv();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await app.fetch(new Request(
+      "https://control.example/api/tenants/22222222-3333-4444-8555-666666666666/proxy/api/v1/exams",
+      { headers: { Origin: "https://attacker.example" } },
+    ), env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: "Origin not allowed." });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("refuses an off-origin or malformed Google callback configuration", async () => {
     const env = makeEnv({ GOOGLE_REDIRECT_URI: "https://attacker.example/steal" });
     const response = await app.fetch(
