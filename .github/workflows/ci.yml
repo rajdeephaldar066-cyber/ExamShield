@@ -126,3 +126,17 @@ jobs:
         run: |
           npx wrangler d1 migrations apply examshield-tenant --local
           npx wrangler d1 migrations apply examshield-tenant --local
+
+  vercel-api-proxy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Validate Vercel API proxy routing
+        run: node --test api-proxy/test/*.test.mjs
