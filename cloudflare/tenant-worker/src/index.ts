@@ -260,6 +260,351 @@ async function createExam(request: Request, env: Env): Promise<Response> {
   }, 201);
 }
 
+type AttemptRow = {
+  attempt_id: string;
+  exam_id: string;
+  student_name: string;
+  client_id_hash: string;
+  status: "active" | "submitted";
+  started_at: number;
+  expires_at: number;
+  last_seen_at: number;
+  answers_json: string;
+  questions_attempted: number;
+  violations: number;
+  score: number | null;
+  total_gradable: number | null;
+  correct_answers: number | null;
+  wrong_answers: number | null;
+  percentage: number | null;
+  auto_submitted: number;
+  submitted_at: number | null;
+  student_code_hash: string;
+};
+
+type GradingQuestion = { question_id: number; correct_answer: string };
+
+function parseStudentPayload(value: unknown): {
+  student_name: string; client_id: string; access_code: string;
+} | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const body = value as Record<string, unknown>;
+  if (typeof body.student_name !== "string" || typeof body.client_id !== "string" ||
+      typeof body.access_code !== "string") return null;
+  const studentName = body.student_name.trim();
+  const clientId = body.client_id.trim();
+  const accessCode = body.access_code.trim().toUpperCase();
+  if (studentName.length < 1 || studentName.length > 100 ||
+      clientId.length < 16 || clientId.length > 128 ||
+      accessCode.length < 8 || accessCode.length > 32) return null;
+  return { student_name: studentName, client_id: clientId, access_code: accessCode };
+}
+
+function parseAnswerPayload(value: unknown): { answers: Record<string, string>; violations: number } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const body = value as Record<string, unknown>;
+  const rawAnswers = body.answers === undefined ? {} : body.answers;
+  const violations = body.violations === undefined ? 0 : body.violations;
+  if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers) ||
+      !Number.isInteger(violations) || Number(violations) < 0 || Number(violations) > 1000) return null;
+  const entries = Object.entries(rawAnswers as Record<string, unknown>);
+  if (entries.length > 500 || entries.some(([key, answer]) =>
+    !/^[1-9][0-9]{0,6}$/.test(key) || typeof answer !== "string" || answer.length > 2000
+  )) return null;
+  return {
+    answers: Object.fromEntries(entries.map(([key, answer]) => [key, (answer as string).trim()])),
+    violations: Number(violations),
+  };
+}
+
+async function fetchAttempt(examId: string, attemptId: string, env: Env): Promise<AttemptRow | null> {
+  return env.DB.prepare(
+    "SELECT * FROM attempts WHERE attempt_id = ? AND exam_id = ?",
+  ).bind(attemptId, examId).first<AttemptRow>();
+}
+
+function attemptResult(row: AttemptRow): Record<string, unknown> {
+  return {
+    attempt_id: row.attempt_id,
+    student_name: row.student_name,
+    status: row.status,
+    started_at: row.started_at,
+    expires_at: row.expires_at,
+    last_seen_at: row.last_seen_at,
+    questions_attempted: row.questions_attempted,
+    correct_answers: row.correct_answers,
+    wrong_answers: row.wrong_answers,
+    score: row.score,
+    total_gradable: row.total_gradable,
+    percentage: row.percentage,
+    violations: row.violations,
+    auto_submitted: Boolean(row.auto_submitted),
+    submitted_at: row.submitted_at,
+  };
+}
+
+async function loadGradingQuestions(examId: string, env: Env): Promise<GradingQuestion[]> {
+  const result = await env.DB.prepare(
+    "SELECT question_id, correct_answer FROM questions WHERE exam_id = ? ORDER BY question_id",
+  ).bind(examId).all<GradingQuestion>();
+  return result.results || [];
+}
+
+function gradeAnswers(questions: GradingQuestion[], answers: Record<string, string>) {
+  const gradable = questions.filter((question) =>
+    question.correct_answer.trim().toUpperCase() !== "REVIEW_REQUIRED"
+  );
+  const allowedIds = new Set(questions.map((question) => String(question.question_id)));
+  const safeAnswers = Object.fromEntries(Object.entries(answers).filter(([key]) => allowedIds.has(key)));
+  const questionsAttempted = questions.filter((question) =>
+    Boolean((safeAnswers[String(question.question_id)] || "").trim())
+  ).length;
+
+  let attemptedGradable = 0;
+  let score = 0;
+  for (const question of gradable) {
+    const answer = (safeAnswers[String(question.question_id)] || "").trim();
+    if (!answer) continue;
+    attemptedGradable += 1;
+    if (answer.toLowerCase() === question.correct_answer.trim().toLowerCase()) score += 1;
+  }
+  const totalGradable = gradable.length;
+  return {
+    answers: safeAnswers,
+    questions_attempted: questionsAttempted,
+    score,
+    correct_answers: score,
+    wrong_answers: attemptedGradable - score,
+    total_gradable: totalGradable,
+    percentage: totalGradable ? Math.round((score / totalGradable) * 1000) / 10 : 0,
+  };
+}
+
+async function maybeCompleteExam(examId: string, env: Env): Promise<void> {
+  await env.DB.prepare(
+    "UPDATE exams SET status = 'completed', completed_at = ? WHERE exam_id = ? AND status = 'open' AND (SELECT COUNT(*) FROM attempts WHERE exam_id = ?) >= max_students AND NOT EXISTS (SELECT 1 FROM attempts WHERE exam_id = ? AND status != 'submitted')",
+  ).bind(Math.floor(Date.now() / 1000), examId, examId, examId).run();
+}
+
+async function finalizeAttempt(
+  examId: string,
+  attemptId: string,
+  inputAnswers: Record<string, string>,
+  violations: number,
+  autoSubmitted: boolean,
+  env: Env,
+): Promise<AttemptRow | null> {
+  const current = await fetchAttempt(examId, attemptId, env);
+  if (!current) return null;
+  if (current.status === "submitted") return current;
+
+  const questions = await loadGradingQuestions(examId, env);
+  const grade = gradeAnswers(questions, inputAnswers);
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    "UPDATE attempts SET status = 'submitted', answers_json = ?, questions_attempted = ?, violations = ?, score = ?, total_gradable = ?, correct_answers = ?, wrong_answers = ?, percentage = ?, auto_submitted = ?, submitted_at = ?, last_seen_at = ? WHERE attempt_id = ? AND exam_id = ? AND status = 'active'",
+  ).bind(
+    JSON.stringify(grade.answers), grade.questions_attempted,
+    Math.max(current.violations, violations), grade.score, grade.total_gradable,
+    grade.correct_answers, grade.wrong_answers, grade.percentage,
+    autoSubmitted ? 1 : 0, now, now, attemptId, examId,
+  ).run();
+
+  const updated = await fetchAttempt(examId, attemptId, env);
+  if (updated?.status === "submitted") await maybeCompleteExam(examId, env);
+  return updated;
+}
+
+async function startStudentAttempt(examId: string, request: Request, env: Env): Promise<Response> {
+  let raw: unknown;
+  try { raw = await request.json(); } catch { return json({ error: "Invalid JSON body." }, 400); }
+  const payload = parseStudentPayload(raw);
+  if (!payload) return json({ error: "Student name, browser ID, or access code is invalid." }, 400);
+
+  const clientHash = await sha256(payload.client_id);
+  const codeHash = await sha256(payload.access_code);
+  const exam = await env.DB.prepare(
+    "SELECT exam_id, status, time_limit_minutes, max_students FROM exams WHERE exam_id = ?",
+  ).bind(examId).first<{
+    exam_id: string; status: string; time_limit_minutes: number; max_students: number;
+  }>();
+  if (!exam) return json({ error: "Exam session not found." }, 404);
+
+  const existing = await env.DB.prepare(
+    "SELECT * FROM attempts WHERE exam_id = ? AND client_id_hash = ?",
+  ).bind(examId, clientHash).first<AttemptRow>();
+  if (existing) {
+    if (existing.student_code_hash !== codeHash) {
+      return json({ error: "This browser is already registered with a different student code." }, 403);
+    }
+    if (existing.status === "submitted") {
+      return json({ error: "This browser has already submitted this exam.", result: attemptResult(existing) }, 409);
+    }
+    if (existing.expires_at <= Math.floor(Date.now() / 1000) || exam.status === "ended" || exam.status === "completed") {
+      const result = await finalizeAttempt(
+        examId, existing.attempt_id, JSON.parse(existing.answers_json || "{}"),
+        existing.violations, true, env,
+      );
+      return json({ status: "submitted", result: result ? attemptResult(result) : null });
+    }
+    let savedAnswers: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(existing.answers_json || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) savedAnswers = parsed;
+    } catch { /* corrupt autosave is treated as empty rather than breaking resume */ }
+    return json({
+      attempt_id: existing.attempt_id,
+      exam_id: examId,
+      started_at: existing.started_at,
+      expires_at: existing.expires_at,
+      time_limit_minutes: exam.time_limit_minutes,
+      status: "active",
+      resumed: true,
+      student_name: existing.student_name,
+      answers: savedAnswers,
+      violations: existing.violations,
+    });
+  }
+
+  if (exam.status !== "open") return json({ error: "This exam session is closed." }, 410);
+  const now = Math.floor(Date.now() / 1000);
+  const attemptId = randomToken(24);
+  const expiresAt = now + exam.time_limit_minutes * 60;
+  try {
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE student_codes SET redeemed_attempt_id = ? WHERE exam_id = ? AND code_hash = ? AND redeemed_attempt_id IS NULL AND EXISTS (SELECT 1 FROM exams WHERE exam_id = ? AND status = 'open' AND (SELECT COUNT(*) FROM attempts WHERE exam_id = ?) < max_students) RETURNING code_hash",
+      ).bind(attemptId, examId, codeHash, examId, examId),
+      env.DB.prepare(
+        "INSERT INTO attempts (attempt_id, exam_id, student_name, client_id_hash, status, started_at, expires_at, last_seen_at, student_code_hash) SELECT ?, ?, ?, ?, 'active', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM student_codes WHERE exam_id = ? AND code_hash = ? AND redeemed_attempt_id = ?)",
+      ).bind(attemptId, examId, payload.student_name, clientHash, now, expiresAt, now, codeHash, examId, codeHash, attemptId),
+    ]);
+    const reserved = Array.isArray(results[0]?.results) && results[0].results.length === 1;
+    const inserted = Number(results[1]?.meta?.changes || 0) === 1;
+    if (!reserved || !inserted) {
+      const code = await env.DB.prepare(
+        "SELECT redeemed_attempt_id FROM student_codes WHERE exam_id = ? AND code_hash = ?",
+      ).bind(examId, codeHash).first<{ redeemed_attempt_id: string | null }>();
+      if (!code) return json({ error: "Invalid student access code." }, 403);
+      if (code.redeemed_attempt_id) return json({ error: "This student access code has already been used." }, 409);
+      const capacity = await env.DB.prepare(
+        "SELECT max_students, (SELECT COUNT(*) FROM attempts WHERE exam_id = ?) AS started FROM exams WHERE exam_id = ? AND status = 'open'",
+      ).bind(examId, examId).first<{ max_students: number; started: number }>();
+      if (!capacity) return json({ error: "This exam session is closed." }, 410);
+      if (capacity.started >= capacity.max_students) {
+        return json({ error: "This exam has reached its student limit." }, 409);
+      }
+      return json({ error: "Unable to reserve this student access code." }, 409);
+    }
+  } catch {
+    // A concurrent start with the same browser ID can hit the unique key.
+    // The retry path below returns the already-created attempt when it matches.
+    const concurrent = await env.DB.prepare(
+      "SELECT * FROM attempts WHERE exam_id = ? AND client_id_hash = ?",
+    ).bind(examId, clientHash).first<AttemptRow>();
+    if (concurrent && concurrent.student_code_hash === codeHash && concurrent.status === "active") {
+      return json({
+        attempt_id: concurrent.attempt_id,
+        exam_id: examId,
+        started_at: concurrent.started_at,
+        expires_at: concurrent.expires_at,
+        time_limit_minutes: exam.time_limit_minutes,
+        status: "active",
+        resumed: true,
+        student_name: concurrent.student_name,
+        answers: JSON.parse(concurrent.answers_json || "{}"),
+        violations: concurrent.violations,
+      });
+    }
+    return json({ error: "This browser or student access code has already been used." }, 409);
+  }
+
+  return json({
+    attempt_id: attemptId,
+    exam_id: examId,
+    started_at: now,
+    expires_at: expiresAt,
+    time_limit_minutes: exam.time_limit_minutes,
+    status: "active",
+    resumed: false,
+    student_name: payload.student_name,
+    answers: {},
+    violations: 0,
+  }, 201);
+}
+
+async function studentHeartbeat(examId: string, attemptId: string, request: Request, env: Env): Promise<Response> {
+  let raw: unknown;
+  try { raw = await request.json(); } catch { return json({ error: "Invalid JSON body." }, 400); }
+  const payload = parseAnswerPayload(raw);
+  if (!payload) return json({ error: "Invalid answer synchronization payload." }, 400);
+
+  const attempt = await fetchAttempt(examId, attemptId, env);
+  if (!attempt) return json({ error: "Attempt not found." }, 404);
+  if (attempt.status === "submitted") return json({ status: "submitted", result: attemptResult(attempt) });
+
+  const exam = await env.DB.prepare(
+    "SELECT status FROM exams WHERE exam_id = ?",
+  ).bind(examId).first<{ status: string }>();
+  const now = Math.floor(Date.now() / 1000);
+  if (attempt.expires_at <= now || exam?.status === "ended" || exam?.status === "completed") {
+    const saved = JSON.parse(attempt.answers_json || "{}") as Record<string, string>;
+    const answers = attempt.expires_at <= now && exam?.status === "open" ? payload.answers : saved;
+    const violations = attempt.expires_at <= now && exam?.status === "open"
+      ? Math.max(attempt.violations, payload.violations)
+      : attempt.violations;
+    const result = await finalizeAttempt(examId, attemptId, answers, violations, true, env);
+    return json({ status: "submitted", result: result ? attemptResult(result) : null });
+  }
+
+  const questions = await loadGradingQuestions(examId, env);
+  const allowedIds = new Set(questions.map((question) => String(question.question_id)));
+  if (Object.keys(payload.answers).some((key) => !allowedIds.has(key))) {
+    return json({ error: "Answer payload contains an unknown question." }, 400);
+  }
+  const result = await env.DB.prepare(
+    "UPDATE attempts SET answers_json = ?, questions_attempted = ?, violations = MAX(violations, ?), last_seen_at = ? WHERE attempt_id = ? AND exam_id = ? AND status = 'active' AND expires_at > ? AND EXISTS (SELECT 1 FROM exams WHERE exam_id = ? AND status = 'open') RETURNING last_seen_at",
+  ).bind(
+    JSON.stringify(payload.answers),
+    Object.values(payload.answers).filter((answer) => answer.trim().length > 0).length,
+    payload.violations, now, attemptId, examId, now, examId,
+  ).first<{ last_seen_at: number }>();
+  if (!result) {
+    const latest = await fetchAttempt(examId, attemptId, env);
+    if (latest?.status === "submitted") return json({ status: "submitted", result: attemptResult(latest) });
+    return json({ error: "This exam attempt is no longer accepting updates." }, 410);
+  }
+  return json({ status: "active", last_seen_at: result.last_seen_at });
+}
+
+async function submitStudentAttempt(examId: string, attemptId: string, request: Request, env: Env): Promise<Response> {
+  let raw: unknown;
+  try { raw = await request.json(); } catch { return json({ error: "Invalid JSON body." }, 400); }
+  const payload = parseAnswerPayload(raw);
+  if (!payload) return json({ error: "Invalid submission payload." }, 400);
+
+  const attempt = await fetchAttempt(examId, attemptId, env);
+  if (!attempt) return json({ error: "Attempt not found." }, 404);
+  if (attempt.status === "submitted") return json(attemptResult(attempt));
+
+  const questions = await loadGradingQuestions(examId, env);
+  const allowedIds = new Set(questions.map((question) => String(question.question_id)));
+  if (Object.keys(payload.answers).some((key) => !allowedIds.has(key))) {
+    return json({ error: "Answer payload contains an unknown question." }, 400);
+  }
+
+  const exam = await env.DB.prepare("SELECT status FROM exams WHERE exam_id = ?")
+    .bind(examId).first<{ status: string }>();
+  const expired = attempt.expires_at <= Math.floor(Date.now() / 1000);
+  const ended = exam?.status !== "open";
+  const result = await finalizeAttempt(
+    examId, attemptId, payload.answers, Math.max(attempt.violations, payload.violations),
+    expired || ended, env,
+  );
+  if (!result) return json({ error: "Unable to finalize this exam attempt." }, 503);
+  return json(attemptResult(result));
+}
+
 async function getStudentExam(examId: string, env: Env): Promise<Response> {
   const exam = await env.DB.prepare(
     "SELECT exam_id, title, time_limit_minutes, max_students, status FROM exams WHERE exam_id = ?",
