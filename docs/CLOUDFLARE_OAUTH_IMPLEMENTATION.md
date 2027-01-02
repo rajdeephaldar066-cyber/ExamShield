@@ -28,7 +28,7 @@ Set these as **Worker secrets/vars**, never in Git:
 
 - `CLOUDFLARE_OAUTH_CLIENT_ID`: client ID from the operator-owned OAuth client.
 - `CLOUDFLARE_OAUTH_CLIENT_SECRET`: server-side client secret.
-- `CLOUDFLARE_OAUTH_REDIRECT_URI`: exact callback URL registered with Cloudflare. It must share the configured `APP_ORIGIN` and use HTTPS in production.
+- `CLOUDFLARE_OAUTH_REDIRECT_URI`: exact callback URL registered with Cloudflare. It must share the configured `API_ORIGIN`; both public origins use HTTPS in production.
 - `CLOUDFLARE_OAUTH_SCOPES`: space-separated, exact scope IDs that were enabled on the registered client.
 - `CLOUDFLARE_TOKEN_ENCRYPTION_KEY`: base64url-encoded 32-byte random key used for AES-256-GCM at rest. Generate and store it in Cloudflare Worker secret storage. Never commit it, send it to the browser, or reuse the Google client secret as this key.
 
@@ -36,12 +36,12 @@ The Cloudflare OAuth flow is disabled unless all required values are valid. No p
 
 ## Current endpoints
 
-- `POST /api/cloudflare/oauth/start` — requires an ExamShield session, a workspace ID, and owner/institution-admin membership. Generates one-time state and an S256 PKCE verifier, encrypts the verifier, stores only the state hash, and redirects to Cloudflare.
+- `POST /api/cloudflare/oauth/start` — requires an ExamShield session, a workspace ID, and owner/institution-admin membership. Generates one-time state and an S256 PKCE verifier, encrypts the verifier, stores only the state hash, and returns an authorizationUrl for the frontend to navigate to Cloudflare.
 - `GET /api/cloudflare/oauth/callback` — binds the callback to the same signed-in ExamShield user, atomically consumes the state, exchanges the code server-side, and fetches the accounts visible to the granted token.
 - `GET /api/cloudflare/accounts/pending?tenant_id=...` — returns only the account IDs/names from the short-lived account-selection handoff to an authorized workspace administrator.
 - `POST /api/cloudflare/accounts/select` — validates the selected account against that handoff, stores encrypted access/refresh tokens in the metadata database, records the granted scopes and account ID, and writes an audit event.
 
-The OAuth callback does not create a Worker or D1 database. Provisioning is a later phase. A workspace must already exist and have an active owner/admin membership. The control plane now exposes initial `GET/POST /api/tenants` APIs for workspace discovery/creation; the frontend workspace and account-selection UI is not yet implemented.
+The OAuth start endpoint returns an authorizationUrl to the frontend; the frontend then navigates the browser to Cloudflare. The OAuth callback uses `API_ORIGIN`; the browser reaches it through the Cloudflare Pages API gateway, while successful and failed flows redirect back to `APP_ORIGIN`. This keeps the API host's host-only session cookie on the API hostname. The OAuth callback does not create a Worker or D1 database. Provisioning is a later phase. A workspace must already exist and have an active owner/admin membership. The control plane now exposes initial `GET/POST /api/tenants` APIs for workspace discovery/creation; the frontend workspace and account-selection UI is not yet implemented.
 
 ## Security properties and current limits
 

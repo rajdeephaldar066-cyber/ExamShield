@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { getGoogleSignInUrl } from "@/lib/byoc-api";
 
 const LOGIN_ERRORS: Record<string, string> = {
   device_limit_reached:
@@ -24,10 +25,7 @@ export default function LoginPage() {
   }, []);
 
   const startGoogleSignIn = () => {
-    const returnTo = "/";
-    const target =
-      "/api/auth/google/start?return_to=" + encodeURIComponent(returnTo);
-    window.location.assign(target);
+    window.location.assign(getGoogleSignInUrl("/"));
   };
 
   return (

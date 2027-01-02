@@ -165,10 +165,11 @@ function makeDatabase() {
 
 function makeEnv(overrides: Record<string, unknown> = {}) {
   return {
-    APP_ORIGIN: "https://examshield.example",
+    APP_ORIGIN: "https://app.examshield.example",
+    API_ORIGIN: "https://api.examshield.example",
     GOOGLE_CLIENT_ID: "test-client-id.apps.googleusercontent.com",
     GOOGLE_CLIENT_SECRET: "test-client-secret",
-    GOOGLE_REDIRECT_URI: "https://examshield.example/api/auth/google/callback",
+    GOOGLE_REDIRECT_URI: "https://api.examshield.example/api/auth/google/callback",
     GATEWAY_ISSUER: "https://control.examshield.test",
     GATEWAY_PRIVATE_KEY: "",
     DB: makeDatabase(),
@@ -220,12 +221,12 @@ describe("ExamShield BYOC control plane", () => {
     const allowed = await app.fetch(
       new Request("https://control.example/api/anything", {
         method: "OPTIONS",
-        headers: { Origin: "https://examshield.example" },
+        headers: { Origin: "https://app.examshield.example" },
       }),
       env,
     );
     expect(allowed.status).toBe(204);
-    expect(allowed.headers.get("access-control-allow-origin")).toBe("https://examshield.example");
+    expect(allowed.headers.get("access-control-allow-origin")).toBe("https://app.examshield.example");
 
     const denied = await app.fetch(
       new Request("https://control.example/api/anything", {
@@ -248,7 +249,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const response = await app.fetch(
       new Request("https://control.example/api/auth/google/start?return_to=%2Fteacher%2Fdashboard", {
-        headers: { Origin: "https://examshield.example" },
+        headers: { Origin: "https://app.examshield.example" },
       }),
       env,
     );
@@ -313,7 +314,7 @@ describe("ExamShield BYOC control plane", () => {
       {
         method: "POST",
         headers: {
-          Origin: "https://examshield.example",
+          Origin: "https://app.examshield.example",
           Cookie: "__Host-examshield_session=" + sessionToken,
           "content-type": "application/json",
           Authorization: "Bearer browser-supplied-value-must-not-pass",
@@ -388,7 +389,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const response = await app.fetch(new Request(
       "https://control.example/api/tenants/" + tenantId + "/proxy/api/v1/exam/exam_public",
-      { headers: { Origin: "https://examshield.example" } },
+      { headers: { Origin: "https://app.examshield.example" } },
     ), env);
 
     expect(response.status).toBe(200);
@@ -422,6 +423,20 @@ describe("ExamShield BYOC control plane", () => {
     );
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ error: "Google sign-in is not configured correctly." });
+  });
+
+  it("requires Google OAuth callbacks to use the public API origin", async () => {
+    const env = makeEnv({
+      GOOGLE_REDIRECT_URI: "https://app.examshield.example/api/auth/google/callback",
+    });
+    const response = await app.fetch(
+      new Request("https://control.example/api/auth/google/start"),
+      env,
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      error: "Google sign-in is not configured correctly.",
+    });
   });
 
   it("rejects a callback without the browser binding and consumes no identity", async () => {
@@ -474,7 +489,7 @@ describe("ExamShield BYOC control plane", () => {
 
     const start = await app.fetch(
       new Request("https://control.example/api/auth/google/start?return_to=%2Fteacher%2Fdashboard", {
-        headers: { Origin: "https://examshield.example" },
+        headers: { Origin: "https://app.examshield.example" },
       }),
       env,
     );
@@ -518,7 +533,7 @@ describe("ExamShield BYOC control plane", () => {
       env,
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("location")).toBe("https://examshield.example/teacher/dashboard");
+    expect(callback.headers.get("location")).toBe("https://app.examshield.example/teacher/dashboard");
 
     const setCookies = callback.headers.get("set-cookie") || "";
     expect(setCookies).toContain("HttpOnly");
@@ -548,7 +563,7 @@ describe("ExamShield BYOC control plane", () => {
       new Request("https://control.example/api/auth/logout", {
         method: "POST",
         headers: {
-          Origin: "https://examshield.example",
+          Origin: "https://app.examshield.example",
           Cookie: `__Host-examshield_session=${sessionToken}`,
         },
       }),
@@ -703,7 +718,7 @@ describe("ExamShield BYOC control plane", () => {
     expect(list.status).toBe(401);
     const create = await app.fetch(new Request("https://control.example/api/tenants", {
       method: "POST",
-      headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+      headers: { Origin: "https://app.examshield.example", "content-type": "application/json" },
       body: JSON.stringify({ type: "personal" }),
     }), env);
     expect(create.status).toBe(401);
@@ -718,7 +733,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(new Request("https://control.example/api/tenants", {
       method: "POST",
       headers: {
-        Origin: "https://examshield.example",
+        Origin: "https://app.examshield.example",
         Cookie: "__Host-examshield_session=" + sessionToken,
         "content-type": "application/json",
       },
@@ -749,7 +764,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(new Request("https://control.example/api/tenants", {
       method: "POST",
       headers: {
-        Origin: "https://examshield.example",
+        Origin: "https://app.examshield.example",
         Cookie: "__Host-examshield_session=" + sessionToken,
         "content-type": "application/json",
       },
@@ -764,7 +779,7 @@ describe("ExamShield BYOC control plane", () => {
     const env = makeEnv();
     const create = await app.fetch(new Request("https://control.example/api/tenants/12345678-1234-1234-1234-123456789abc/invitations", {
       method: "POST",
-      headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+      headers: { Origin: "https://app.examshield.example", "content-type": "application/json" },
       body: JSON.stringify({}),
     }), env);
     expect(create.status).toBe(401);
@@ -780,7 +795,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(new Request("https://control.example/api/invitations/redeem", {
       method: "POST",
       headers: {
-        Origin: "https://examshield.example",
+        Origin: "https://app.examshield.example",
         Cookie: "__Host-examshield_session=" + sessionToken,
         "content-type": "application/json",
       },
@@ -795,7 +810,7 @@ describe("ExamShield BYOC control plane", () => {
     const env = makeEnv({
       CLOUDFLARE_OAUTH_CLIENT_ID: "cf-client-id",
       CLOUDFLARE_OAUTH_CLIENT_SECRET: "cf-client-secret",
-      CLOUDFLARE_OAUTH_REDIRECT_URI: "https://examshield.example/api/cloudflare/oauth/callback",
+      CLOUDFLARE_OAUTH_REDIRECT_URI: "https://api.examshield.example/api/cloudflare/oauth/callback",
       CLOUDFLARE_OAUTH_SCOPES: "account.read workers-platform.write",
       CLOUDFLARE_TOKEN_ENCRYPTION_KEY: key,
     });
@@ -808,7 +823,7 @@ describe("ExamShield BYOC control plane", () => {
       new Request("https://control.example/api/cloudflare/oauth/start", {
         method: "POST",
         headers: {
-          Origin: "https://examshield.example",
+          Origin: "https://app.examshield.example",
           Cookie: "__Host-examshield_session=" + sessionToken,
           "content-type": "application/json",
         },
@@ -816,11 +831,13 @@ describe("ExamShield BYOC control plane", () => {
       }),
       env,
     );
-    expect(response.status).toBe(302);
-    const authorization = new URL(response.headers.get("location")!);
+    expect(response.status).toBe(200);
+    const payload = await response.json() as { authorizationUrl: string };
+    const authorization = new URL(payload.authorizationUrl);
     expect(authorization.origin).toBe("https://dash.cloudflare.com");
     expect(authorization.pathname).toBe("/oauth2/auth");
     expect(authorization.searchParams.get("client_id")).toBe("cf-client-id");
+    expect(authorization.searchParams.get("redirect_uri")).toBe("https://api.examshield.example/api/cloudflare/oauth/callback");
     expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
     expect(authorization.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(db.cloudflareStates.size).toBe(1);
@@ -835,7 +852,7 @@ describe("ExamShield BYOC control plane", () => {
     const response = await app.fetch(
       new Request("https://control.example/api/cloudflare/oauth/start", {
         method: "POST",
-        headers: { Origin: "https://examshield.example", "content-type": "application/json" },
+        headers: { Origin: "https://app.examshield.example", "content-type": "application/json" },
         body: JSON.stringify({ tenantId: "12345678-1234-1234-1234-123456789abc" }),
       }),
       env,

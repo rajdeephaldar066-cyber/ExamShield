@@ -35,14 +35,15 @@ Unauthenticated `/api/auth/me` requests return HTTP 401. Logout requires the con
 
 Configure these values for the control-plane Worker:
 
-- `APP_ORIGIN`: exact canonical origin of the ExamShield application, with no trailing slash.
+- `APP_ORIGIN`: exact canonical frontend origin, with no trailing slash.
+- `API_ORIGIN`: exact public control-plane API origin, with no trailing slash.
 - `GOOGLE_CLIENT_ID`: OAuth client ID created in Google Cloud Console.
 - `GOOGLE_CLIENT_SECRET`: OAuth client secret, configured as a Worker secret and never committed.
-- `GOOGLE_REDIRECT_URI`: exact registered callback URL ending in `/api/auth/google/callback`. It must share the exact origin in `APP_ORIGIN`; production origins must use HTTPS (HTTP localhost is allowed for local development).
+- `GOOGLE_REDIRECT_URI`: exact registered callback URL ending in `/api/auth/google/callback`. It must share the exact origin in `API_ORIGIN`; both public origins must use HTTPS in production (HTTP localhost is allowed for local development).
 
 For local development, use an untracked `.dev.vars` file. Never commit it. For a deployed Worker, use Wrangler secrets for `GOOGLE_CLIENT_SECRET`; configure the client ID and redirect URI as Worker variables or secrets according to the deployment policy.
 
-The redirect URI configured in Google Cloud Console must exactly match `GOOGLE_REDIRECT_URI`. The OAuth consent screen and authorized domains must also be configured before a real login can work.
+The redirect URI configured in Google Cloud Console must exactly match `GOOGLE_REDIRECT_URI`. In production the browser starts login at `API_ORIGIN`; the Vercel proxy forwards the callback to the control-plane Worker, which redirects successful sign-in back to `APP_ORIGIN`. The frontend and API origins must be HTTPS sibling subdomains so the API's host-only SameSite cookies work with credentialed requests. The OAuth consent screen and authorized domains must also be configured before a real login can work.
 
 No production credentials are included in this repository. No live Google login or production deployment has been performed as part of this implementation.
 

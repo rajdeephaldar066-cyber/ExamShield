@@ -3,6 +3,7 @@ import { TENANT_WORKER_BUNDLE_BASE64, TENANT_WORKER_MIGRATION_SQL } from "./gene
 interface Env {
   DB: D1Database;
   APP_ORIGIN: string;
+  API_ORIGIN: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   GOOGLE_REDIRECT_URI: string;
@@ -245,9 +246,13 @@ async function verifyGoogleIdToken(idToken: string, env: Env, expectedNonceHash:
 function googleConfigIsValid(env: Env): boolean {
   try {
     const app = new URL(env.APP_ORIGIN);
+    const api = new URL(env.API_ORIGIN);
     const callback = new URL(env.GOOGLE_REDIRECT_URI);
-    const secureOrigin = app.protocol === "https:" || (app.protocol === "http:" && app.hostname === "localhost");
-    return secureOrigin && app.origin === env.APP_ORIGIN && callback.origin === app.origin &&
+    const secureOrigin = (url: URL) =>
+      url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "localhost");
+    return secureOrigin(app) && secureOrigin(api) &&
+      app.origin === env.APP_ORIGIN && api.origin === env.API_ORIGIN &&
+      callback.origin === api.origin &&
       callback.pathname === "/api/auth/google/callback" && !callback.search && !callback.hash;
   } catch {
     return false;
@@ -448,12 +453,15 @@ interface CloudflareAccount { id: string; name: string; }
 function cloudflareConfigIsValid(env: Env): boolean {
   try {
     const app = new URL(env.APP_ORIGIN);
+    const api = new URL(env.API_ORIGIN);
     const callback = new URL(env.CLOUDFLARE_OAUTH_REDIRECT_URI);
     const scopes = env.CLOUDFLARE_OAUTH_SCOPES.split(" ").filter(Boolean);
-    const secure = app.protocol === "https:" || (app.protocol === "http:" && app.hostname === "localhost");
+    const secureOrigin = (url: URL) =>
+      url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "localhost");
     return Boolean(env.CLOUDFLARE_OAUTH_CLIENT_ID && env.CLOUDFLARE_OAUTH_CLIENT_SECRET &&
-      env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY && secure && app.origin === env.APP_ORIGIN &&
-      callback.origin === app.origin && callback.pathname === "/api/cloudflare/oauth/callback" &&
+      env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY && secureOrigin(app) && secureOrigin(api) &&
+      app.origin === env.APP_ORIGIN && api.origin === env.API_ORIGIN &&
+      callback.origin === api.origin && callback.pathname === "/api/cloudflare/oauth/callback" &&
       !callback.search && !callback.hash && scopes.length > 0 && scopes.length <= 30 && scopes.includes("account.read") &&
       scopes.every((scope) => /^[a-z][a-z0-9.-]{1,100}$/.test(scope)));
   } catch { return false; }
@@ -842,7 +850,7 @@ async function startCloudflareOAuth(request: Request, env: Env): Promise<Respons
     code_challenge: challenge,
     code_challenge_method: "S256",
   }).toString();
-  return redirect(authorization.toString());
+  return json({ authorizationUrl: authorization.toString() });
 }
 
 async function listCloudflareAccounts(accessToken: string): Promise<CloudflareAccount[]> {
@@ -909,7 +917,7 @@ async function completeCloudflareOAuth(request: Request, env: Env): Promise<Resp
       token.expires_in ? timestamp + token.expires_in : null,
       JSON.stringify((token.scope || env.CLOUDFLARE_OAUTH_SCOPES).split(" ").filter(Boolean)),
       JSON.stringify(accounts), timestamp + CLOUDFLARE_PENDING_TTL_SECONDS, timestamp).run();
-    return redirect(new URL("/settings/cloudflare?workspace=" + encodeURIComponent(pending.tenant_id) + "&select_account=1", env.APP_ORIGIN).toString());
+    return redirect(new URL("/settings/cloudflare?tenant_id=" + encodeURIComponent(pending.tenant_id) + "&select_account=1", env.APP_ORIGIN).toString());
   } catch { return redirect(failure); }
 }
 

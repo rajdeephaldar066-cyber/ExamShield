@@ -1,0 +1,15 @@
+# Copy this file to .dev.vars for local Wrangler development.
+# Empty values intentionally leave provider integrations disabled until configured.
+APP_ORIGIN="http://localhost:8787"
+API_ORIGIN="http://localhost:8787"
+GOOGLE_CLIENT_ID=""
+GOOGLE_CLIENT_SECRET=""
+GOOGLE_REDIRECT_URI="http://localhost:8787/api/auth/google/callback"
+CLOUDFLARE_OAUTH_CLIENT_ID=""
+CLOUDFLARE_OAUTH_CLIENT_SECRET=""
+CLOUDFLARE_OAUTH_REDIRECT_URI="http://localhost:8787/api/cloudflare/oauth/callback"
+CLOUDFLARE_OAUTH_SCOPES=""
+CLOUDFLARE_TOKEN_ENCRYPTION_KEY=""
+GATEWAY_ISSUER="http://localhost:8787"
+GATEWAY_PRIVATE_KEY=""
+GATEWAY_PUBLIC_KEY=""
