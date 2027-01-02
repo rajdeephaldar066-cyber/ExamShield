@@ -12,6 +12,8 @@ database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
 [vars]
-APP_ORIGIN = "http://localhost:8787"
-API_ORIGIN = "http://localhost:8787"
-GATEWAY_ISSUER = "https://control.example.invalid"
+APP_ORIGIN = "https://app.examshield.run.place"
+API_ORIGIN = "https://api.examshield.run.place"
+GOOGLE_REDIRECT_URI = "https://api.examshield.run.place/api/auth/google/callback"
+CLOUDFLARE_OAUTH_REDIRECT_URI = "https://api.examshield.run.place/api/cloudflare/oauth/callback"
+GATEWAY_ISSUER = "https://api.examshield.run.place"
