@@ -1389,9 +1389,10 @@ async function provisionTenant(request: Request, tenantId: string, env: Env): Pr
     return json({
       error: "Tenant provisioning did not complete.",
       code,
-      retryable: !["cloudflare_permissions_missing", "gateway_key_configuration_missing",
-        "gateway_public_key_invalid", "cloudflare_worker_name_conflict",
-        "cloudflare_workers_dev_subdomain_required"].includes(code),
+      retryable: !["cloudflare_permissions_missing", "cloudflare_authorization_expired",
+        "cloudflare_reauthorization_required", "gateway_key_configuration_missing",
+        "gateway_public_key_invalid", "gateway_key_pair_invalid", "gateway_key_pair_mismatch",
+        "cloudflare_worker_name_conflict", "cloudflare_workers_dev_subdomain_required"].includes(code),
     }, 502);
   }
 }
