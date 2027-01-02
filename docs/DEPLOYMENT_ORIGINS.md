@@ -74,6 +74,6 @@ Do not point the public API hostname at an organisation's tenant Worker. The con
 
 A later paid-domain migration changes the frontend custom domain, DNS, API hosting/proxy arrangement, frontend/API environment variables and OAuth callback registrations. Tenant Worker URLs and tenant D1 databases do not move.
 
-DNS Exit's free domain is a temporary dependency, not permanent domain ownership. Keep the default GitHub Pages project URL available as a fallback, and do not treat a free-domain name as guaranteed forever.
+DNS Exit's free domain is a temporary dependency, not permanent domain ownership. The build retains support for the default GitHub Pages project path; if the custom domain is later removed in Pages settings, redeploy so the workflow picks up the restored project-site base path. Do not assume the default `github.io` URL remains a separate canonical fallback while a custom domain is configured.
 
 This change only prepares the static frontend's GitHub Pages path handling and documents the remaining deployment boundary. It does not configure a production hostname, DNS record, OAuth redirect registration, Cloudflare route, cookie setting or production secret. The full BYOC frontend workflow remains unimplemented.
