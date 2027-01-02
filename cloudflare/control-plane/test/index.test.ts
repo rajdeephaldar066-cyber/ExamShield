@@ -831,8 +831,9 @@ describe("ExamShield BYOC control plane", () => {
       }),
       env,
     );
-    expect(response.status).toBe(302);
-    const authorization = new URL(response.headers.get("location")!);
+    expect(response.status).toBe(200);
+    const payload = await response.json() as { authorizationUrl: string };
+    const authorization = new URL(payload.authorizationUrl);
     expect(authorization.origin).toBe("https://dash.cloudflare.com");
     expect(authorization.pathname).toBe("/oauth2/auth");
     expect(authorization.searchParams.get("client_id")).toBe("cf-client-id");
