@@ -13,4 +13,5 @@ migrations_dir = "migrations"
 
 [vars]
 APP_ORIGIN = "http://localhost:8787"
+API_ORIGIN = "http://localhost:8787"
 GATEWAY_ISSUER = "https://control.example.invalid"
