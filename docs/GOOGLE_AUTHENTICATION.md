@@ -14,6 +14,7 @@ ExamShield uses Google's server-side OpenID Connect authorization-code flow. The
 6. The control plane verifies the ID-token RS256 signature using Google's published JWKS, then validates issuer, audience/authorized party, expiry, issued-at time, not-before time when present, nonce and verified email.
 7. The stable Google `sub` identifies the user. Email is mutable profile information, not the identity key.
 8. The control plane creates a cryptographically random opaque ExamShield session. Only its SHA-256 hash is stored in `app_sessions`; the raw value is issued in an HttpOnly, Secure, SameSite=Lax cookie.
+9. The browser also receives a long-lived opaque device cookie. Its SHA-256 hash is stored with the session, so a repeat login from the same browser replaces that browser's session instead of consuming another device slot.
 
 The control plane never returns Google's ID token, access token, client secret or the raw ExamShield session token in a JSON response.
 
@@ -50,8 +51,13 @@ No production credentials are included in this repository. No live Google login 
 - OIDC state and browser binding expire after 10 minutes and are consumed once.
 - The browser-binding cookie is HttpOnly, Secure, SameSite=Lax and scoped to the host. It carries the short-lived PKCE verifier; only its hash is stored in D1.
 - Sessions expire after 7 days. The server checks expiry on every authenticated request.
+- A Google identity may have at most **two active browser-device sessions** at once. A third browser login is denied with the `device_limit_reached` login error; existing sessions are not silently displaced. The user must log out from one of the already-authorized browsers before another browser can sign in.
+- Each browser installation receives a random 256-bit device cookie with a 1-year lifetime. The cookie is HttpOnly, Secure and SameSite=Lax; only its SHA-256 hash is stored in D1. A same-browser re-login rotates its session token and invalidates the previous session for that browser.
+- Device slots are enforced by one conditional SQLite insert/upsert, backed by a unique index on `(user_id, device_hash)`. The check and write are one database statement, avoiding a check-then-insert race between simultaneous callbacks.
+- Existing sessions created before the device migration have a NULL device hash and count individually until they expire or are logged out.
 - Session identifiers are 256-bit random values; only SHA-256 hashes are stored.
-- Logout deletes the server-side session, so a copied old cookie no longer authenticates.
+- Logout deletes the server-side session, so a copied old cookie no longer authenticates. The device cookie remains so that signing in again from the same browser does not consume an additional slot.
+- The limit identifies browser installations, not physical hardware. A separate browser profile or private-browsing session may count as another device; clearing the device cookie also makes that browser appear new.
 - State and session cookies use the `__Host-` prefix, Secure and Path=/, with no Domain attribute.
 - State-changing logout requests require an exact Origin match. Credentialed CORS responses are restricted to `APP_ORIGIN`.
 
