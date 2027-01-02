@@ -4,7 +4,7 @@
 >
 > The teacher-hosted FastAPI workflow documented below describes the existing implementation inherited from the current feature branch. It is not the target architecture for the new multi-tenant platform. The BYOC onboarding and provisioning flow is not live yet.
 >
-> Deployment guides: [central control plane](docs/CONTROL_PLANE_DEPLOYMENT.md), [API hostname proxy](api-proxy/README.md), and [production origins](docs/DEPLOYMENT_ORIGINS.md).
+> Deployment guides: [central control plane](docs/CONTROL_PLANE_DEPLOYMENT.md), [API hostname proxy](api-proxy/README.md), and [production origins](docs/DEPLOYMENT_ORIGINS.md). [BYOC frontend migration](docs/BYOC_FRONTEND_MIGRATION.md).
 
 ExamShield is a browser-based exam interface with a temporary, teacher-hosted session server.
 
