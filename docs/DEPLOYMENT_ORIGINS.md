@@ -1,11 +1,10 @@
 # Production browser and API origins
 
 Status: the frontend custom hostname is configured on GitHub Pages, but its
-currently served HTML still needs the corrected PR #3 build. The production
-API hostname has a selected implementation: a Vercel reverse-proxy project
-that will expose `https://api.examshield.run.place` and forward requests to
-the central Cloudflare control-plane Worker. The Vercel project, DNS record,
-Worker and OAuth registrations are not deployed yet.
+currently served HTML still needs the corrected PR #3 build. The selected API
+hostname implementation is a Cloudflare Pages Function gateway at
+`https://api.examshield.run.place`. The project and DNS record are not yet
+deployed.
 
 ## Domain and DNS ownership
 
@@ -14,20 +13,21 @@ The registered free domain is `examshield.run.place`, delegated under
 DNS record editor.
 
 Keep DNS Exit as the DNS provider. Do not replace its nameservers with
-Cloudflare nameservers. The delegated subdomain cannot be onboarded as an
-ordinary standalone Cloudflare zone on the Free plan, and a DNS CNAME alone
-does not create a Cloudflare Worker Custom Domain.
+Cloudflare nameservers. Although this delegated subdomain cannot be onboarded
+as an ordinary standalone Cloudflare zone on the Free plan, Cloudflare Pages
+supports custom **subdomains** on externally managed DNS without adding the
+parent domain as a Cloudflare zone.
 
 DNS Exit calls its CNAME editor **Alias Records**.
 
 | Hostname | DNS Exit host | Target |
 | --- | --- | --- |
 | `app.examshield.run.place` | `app` | `rajdeephaldar066-cyber.github.io` |
-| `api.examshield.run.place` | `api` | The exact CNAME target shown by the Vercel project |
+| `api.examshield.run.place` | `api` | Exact Pages project hostname, e.g. `examshield-api-gateway.pages.dev` |
 
-Do not include `https://`, a URL path or an IP address in a CNAME target.
-Do not guess Vercel's target; copy the value shown in Project Settings →
-Domains. Add any requested Vercel TXT verification record exactly as shown.
+For the API hostname, first add `api.examshield.run.place` under the Pages
+project's **Custom domains** settings. Then add the DNS Exit Alias/CNAME using
+the exact `.pages.dev` hostname assigned by Cloudflare. Do not guess it.
 Keep the existing `app` record and DNS Exit nameservers unchanged.
 
 ## GitHub Pages frontend
@@ -46,38 +46,38 @@ published. The corrected workflow must be manually run from
 the corrected static build. Verify the live HTML and the actual CSS/JS asset
 responses after the workflow completes.
 
-## Vercel API hostname
+## Cloudflare Pages API hostname
 
 The public API origin will be:
 
 `https://api.examshield.run.place`
 
-The Vercel project is configured from the repository's `api-proxy/` directory.
-Its Vercel route forwards every `/api/<path>` request to
-`${CONTROL_PLANE_ORIGIN}/api/<path>`. It is an external-origin reverse proxy,
-not a browser redirect. The browser keeps using `api.examshield.run.place`.
+The Pages project is configured from the repository's `api-proxy/` directory:
 
-The Vercel project uses one environment variable:
+- Root directory: `api-proxy`.
+- Build command: empty / no build command.
+- Build output directory: `public`.
+- Functions source: `functions/api/[[path]].js`.
+- Production variable: `CONTROL_PLANE_ORIGIN`, the exact HTTPS
+  `.workers.dev` origin of the central control-plane Worker.
 
-- `CONTROL_PLANE_ORIGIN`: the exact HTTPS origin of the deployed central
-  control-plane Worker, e.g.
-  `https://examshield-control-plane.<account-subdomain>.workers.dev`.
-  It is configured in Vercel Project Settings, not committed to Git.
+The Function forwards only `/api/*` requests to the configured control-plane
+origin. It does not accept a target host from the browser. The outgoing fetch
+uses manual redirect handling, which is required for OAuth `302 Location`
+responses. It returns the upstream response directly so `Set-Cookie`,
+including multiple cookies, response status and CORS headers remain intact.
+The output directory contains `_routes.json` so static assets do not invoke
+the Function.
 
-Set the Vercel project's Root Directory to `api-proxy`, framework preset to
-Other, and Production Branch to `feat/vercel-api-proxy` while this work
-remains in draft PRs. After the proxy work is reviewed and merged, move the
-Production Branch to the stable branch. Add `api.examshield.run.place` in
-Vercel Project Settings → Domains, then create the exact CNAME/TXT records
-Vercel requests in DNS Exit. Vercel provisions HTTPS after domain verification.
+Cloudflare Pages custom subdomains do not require the parent domain to be an
+active Cloudflare zone. Add `api.examshield.run.place` in Pages → Custom
+domains, then create the exact CNAME/alias in DNS Exit pointing to the
+`.pages.dev` hostname. Cloudflare provisions HTTPS after the hostname is
+activated. Do not use Workers Custom Domains for this delegated subdomain;
+that feature has a separate active-zone/zone-ownership requirement.
 
-The proxy must pass through the original browser `Origin`, cookies, response
-`Set-Cookie` headers and OAuth `Location` redirects. API responses are
-marked `Cache-Control: no-store`. These behaviors still require a real
-browser integration test before authentication can be considered production
-ready.
-
-See [the Vercel API gateway deployment guide](../api-proxy/README.md) and [the central control-plane deployment guide](CONTROL_PLANE_DEPLOYMENT.md).
+See [the Cloudflare Pages API gateway deployment guide](../api-proxy/README.md)
+and [the central control-plane deployment guide](CONTROL_PLANE_DEPLOYMENT.md).
 
 ## Separate application and API origins
 
@@ -86,8 +86,8 @@ The control plane uses two distinct public origins:
 - `APP_ORIGIN=https://app.examshield.run.place`: exact browser frontend origin.
   It controls credentialed CORS, browser Origin checks and post-login redirects.
 - `API_ORIGIN=https://api.examshield.run.place`: exact public API origin
-  exposed by Vercel. It owns the host-only session and OAuth state cookies and
-  is the origin of both OAuth callback URLs.
+  exposed by Cloudflare Pages. It owns the host-only session and OAuth state
+  cookies and is the origin of both OAuth callback URLs.
 
 Production OAuth callbacks:
 
@@ -96,8 +96,8 @@ Production OAuth callbacks:
 
 The Worker validates callback URLs against `API_ORIGIN`, not
 `APP_ORIGIN`. The OAuth providers redirect the browser to the public API
-hostname; Vercel forwards the callback to the Worker. The Worker redirects
-successful sign-in back to `APP_ORIGIN`.
+hostname; the Pages Function forwards the callback to the Worker. The Worker
+redirects successful sign-in back to `APP_ORIGIN`.
 
 The two public origins must both use HTTPS and share the same site
 (`examshield.run.place`) so the host-only `SameSite=Lax` cookies work with
@@ -112,16 +112,16 @@ Cookie and request rules:
 - Keep cookies `Secure; HttpOnly; SameSite=Lax; Path=/`.
 - CORS must allow only the exact `APP_ORIGIN`, with
   `Access-Control-Allow-Credentials: true` and `Vary: Origin`.
-- Never combine credentialed requests with
-  `Access-Control-Allow-Origin: *`.
+- Never combine credentialed requests with `Access-Control-Allow-Origin: *`.
 - State-changing browser API routes must enforce the exact expected Origin;
   CORS alone is not a CSRF defence.
-- The frontend must call the API using absolute URLs under
-  `API_ORIGIN` and `credentials: "include"`.
+- The frontend must call the API using absolute URLs under `API_ORIGIN` and
+  `credentials: "include"`.
 
-The Vercel proxy does not become the control plane and must not receive Google
-or Cloudflare OAuth client secrets, D1 credentials, token-encryption keys or
-gateway signing keys. Those remain Cloudflare Worker secrets.
+The Pages Function is only a transport gateway. It does not become the
+control plane and must not receive Google or Cloudflare OAuth client secrets,
+D1 credentials, token-encryption keys or gateway signing keys. Those remain
+Cloudflare Worker secrets.
 
 ## Tenant infrastructure remains separate
 
@@ -135,16 +135,26 @@ Do not point the public API hostname at an organisation's tenant Worker. The
 control-plane Worker remains ours; it proxies to each tenant's isolated Worker
 after membership checks and signs the gateway assertion.
 
+## Free-plan limits
+
+Cloudflare Pages Functions are billed as Workers requests. The Workers Free
+plan currently allows 100,000 requests per day across Pages Functions and
+Workers in the account. Static assets excluded by `_routes.json` are free and
+unlimited. The gateway uses one Function invocation per API request, in
+addition to the control-plane Worker request. Monitor usage as traffic grows.
+
 ## Deployment gates
 
 Before enabling real sign-in:
 
 1. Publish the corrected GitHub Pages frontend build and verify root asset paths.
-2. Deploy the Vercel `api-proxy/` project, attach
-   `api.examshield.run.place`, configure its CNAME/TXT DNS records and TLS.
+2. Create the Cloudflare Pages project from `api-proxy/`, add
+   `api.examshield.run.place` as a custom subdomain and configure the DNS Exit
+   CNAME to the exact `.pages.dev` hostname.
 3. Create the central control-plane D1 database, replace the placeholder
    database ID, and apply migrations.
-4. Deploy the control-plane Worker and set `CONTROL_PLANE_ORIGIN` in Vercel.
+4. Deploy the control-plane Worker and set `CONTROL_PLANE_ORIGIN` in the
+   Pages project's Production environment.
 5. Configure `APP_ORIGIN`, `API_ORIGIN`, `GATEWAY_ISSUER`, Google OAuth,
    Cloudflare OAuth, AES token-encryption and Ed25519 gateway keys as Worker
    vars/secrets. Verify exact Cloudflare OAuth scopes from the authenticated
