@@ -21,11 +21,14 @@ Before creating the backend resources:
 
 1. Confirm the corrected GitHub Pages build is deployed and serves
    `/_next/...` asset URLs rather than `/ExamShield/_next/...`.
-2. Create the Cloudflare Pages project from this repository with root directory
-   `api-proxy`, build output `public`, and no build command. Add
+2. Create a Direct Upload Pages project (not Git integration) using
+   `npx wrangler@4 pages project create`, with project name
+   `examshield-api-gateway` and production branch `main`. Add
    `api.examshield.run.place` under Pages → Custom domains, then create the
    exact `api` Alias/CNAME to the project's `.pages.dev` hostname in DNS Exit.
-   The API hostname must have valid HTTPS before production OAuth is enabled.
+   Add the Pages-only Cloudflare API token and account ID as GitHub Actions
+   secrets before running the deployment workflow. The API hostname must have
+   valid HTTPS before production OAuth is enabled.
 3. Sign in to the Cloudflare account that will own the central control plane.
    This is the ExamShield operator account, not a teacher/institution tenant
    account. Install/use the Wrangler version in
