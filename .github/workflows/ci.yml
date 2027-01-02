@@ -24,15 +24,32 @@ jobs:
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Build static frontend
+      - name: Build project-site frontend
         working-directory: ./frontend
         env:
           GITHUB_PAGES: "true"
+          GITHUB_PAGES_BASE_PATH: "/ExamShield"
           NEXT_TELEMETRY_DISABLED: "1"
         run: |
           npm ci
           npm audit --audit-level=moderate
           npm run build
+          grep -R -q 'ExamShield/_next/' out --include='*.html'
+
+      - name: Build custom-domain frontend
+        working-directory: ./frontend
+        env:
+          GITHUB_PAGES: "true"
+          GITHUB_PAGES_BASE_PATH: ""
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          rm -rf .next out
+          npm run build
+          grep -R -q '/_next/static/' out --include='*.html'
+          if grep -R -q 'ExamShield/_next/' out --include='*.html'; then
+            echo "Custom-domain build unexpectedly contains the project-site asset prefix."
+            exit 1
+          fi
 
   backend-syntax:
     runs-on: ubuntu-latest
