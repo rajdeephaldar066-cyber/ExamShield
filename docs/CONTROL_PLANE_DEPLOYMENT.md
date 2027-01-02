@@ -74,7 +74,7 @@ The tracked `wrangler.toml` now contains the intended production values:
 
 The API hostname can be pointed at Cloudflare Pages before the control plane exists; its
 health route will become useful after the Worker is deployed and
-`CONTROL_PLANE_ORIGIN` is configured in Vercel.
+`CONTROL_PLANE_ORIGIN` is configured in the Cloudflare Pages project's Production variables.
 
 For local development, copy the template:
 
