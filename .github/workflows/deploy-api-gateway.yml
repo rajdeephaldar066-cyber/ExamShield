@@ -1,0 +1,45 @@
+name: Deploy ExamShield API Gateway
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "api-proxy/**"
+      - ".github/workflows/deploy-api-gateway.yml"
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: examshield-api-gateway-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy Cloudflare Pages API Gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Test API gateway
+        working-directory: ./api-proxy
+        run: npm test
+
+      - name: Deploy Pages project
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: api-proxy
+          command: pages deploy public --project-name=examshield-api-gateway --branch=main
+          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
