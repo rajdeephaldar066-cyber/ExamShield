@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { controlPlaneApiUrl } from "@/lib/control-plane";
 
 const LOGIN_ERRORS: Record<string, string> = {
   device_limit_reached:
@@ -24,10 +25,9 @@ export default function LoginPage() {
   }, []);
 
   const startGoogleSignIn = () => {
-    const returnTo = "/";
-    const target =
-      "/api/auth/google/start?return_to=" + encodeURIComponent(returnTo);
-    window.location.assign(target);
+    const target = new URL(controlPlaneApiUrl("/api/auth/google/start"));
+    target.searchParams.set("return_to", "/");
+    window.location.assign(target.toString());
   };
 
   return (
