@@ -402,6 +402,123 @@ describe("ExamShield BYOC control plane", () => {
     expect(afterLogout.status).toBe(401);
   });
 
+  it("limits each Google identity to two active browser devices while allowing same-device relogin", async () => {
+    const env = makeEnv();
+    const db = env.DB as ReturnType<typeof makeDatabase>;
+    const pair = await crypto.subtle.generateKey(
+      { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    const jwk = { ...publicJwk, kid: "device-limit-key", alg: "RS256", use: "sig" };
+    let signedToken = "";
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input);
+      if (target === "https://accounts.google.com/.well-known/openid-configuration") {
+        return new Response(JSON.stringify({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+        }), { headers: { "content-type": "application/json" } });
+      }
+      if (target === "https://oauth2.googleapis.com/token") {
+        const form = new URLSearchParams(String(init?.body || ""));
+        expect(form.get("code_verifier")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+        return new Response(JSON.stringify({ id_token: signedToken }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target === "https://www.googleapis.com/oauth2/v3/certs") {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error("Unexpected fetch target");
+    }));
+
+    const loginFromBrowser = async (existingDeviceCookie?: string) => {
+      const headers = new Headers({ Origin: env.APP_ORIGIN });
+      if (existingDeviceCookie) headers.set("Cookie", "__Host-examshield_device=" + existingDeviceCookie);
+      const start = await app.fetch(new Request("https://control.example/api/auth/google/start", { headers }), env);
+      expect(start.status).toBe(302);
+
+      const authorization = new URL(start.headers.get("location")!);
+      const setCookies = start.headers.get("set-cookie") || "";
+      const oidcMatch = setCookies.match(/__Host-examshield_oidc=([^;,]+)/);
+      const generatedDeviceMatch = setCookies.match(/__Host-examshield_device=([^;,]+)/);
+      expect(oidcMatch).toBeTruthy();
+      const deviceCookie = generatedDeviceMatch?.[1] || existingDeviceCookie;
+      expect(deviceCookie).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      const nonce = authorization.searchParams.get("nonce")!;
+
+      const header = encodeJson({ alg: "RS256", kid: "device-limit-key", typ: "JWT" });
+      const payload = encodeJson({
+        iss: "https://accounts.google.com",
+        aud: env.GOOGLE_CLIENT_ID,
+        sub: "shared-google-subject",
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000),
+        nonce,
+        email: "teacher@example.com",
+        email_verified: true,
+        name: "Example Teacher",
+      });
+      const signingInput = header + "." + payload;
+      const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, new TextEncoder().encode(signingInput));
+      signedToken = signingInput + "." + base64Url(new Uint8Array(signature));
+
+      const callback = await app.fetch(new Request(
+        "https://control.example/api/auth/google/callback?code=one-time-code&state=" +
+          encodeURIComponent(authorization.searchParams.get("state")!),
+        { headers: { Cookie: "__Host-examshield_oidc=" + oidcMatch![1] + "; __Host-examshield_device=" + deviceCookie } },
+      ), env);
+      const callbackCookies = callback.headers.get("set-cookie") || "";
+      const sessionMatch = callbackCookies.match(/__Host-examshield_session=([^;,]+)/);
+      return { callback, deviceCookie: deviceCookie!, sessionToken: sessionMatch?.[1] || null };
+    };
+
+    const firstDevice = await loginFromBrowser();
+    expect(firstDevice.callback.status).toBe(302);
+    expect(firstDevice.sessionToken).toBeTruthy();
+    expect(db.sessions.size).toBe(1);
+
+    const secondDevice = await loginFromBrowser();
+    expect(secondDevice.callback.status).toBe(302);
+    expect(secondDevice.sessionToken).toBeTruthy();
+    expect(secondDevice.deviceCookie).not.toBe(firstDevice.deviceCookie);
+    expect(db.sessions.size).toBe(2);
+
+    const sameDeviceRelogin = await loginFromBrowser(firstDevice.deviceCookie);
+    expect(sameDeviceRelogin.callback.status).toBe(302);
+    expect(sameDeviceRelogin.sessionToken).toBeTruthy();
+    expect(sameDeviceRelogin.sessionToken).not.toBe(firstDevice.sessionToken);
+    expect(sameDeviceRelogin.deviceCookie).toBe(firstDevice.deviceCookie);
+    expect(db.sessions.size).toBe(2);
+
+    const thirdDevice = await loginFromBrowser();
+    expect(thirdDevice.callback.status).toBe(302);
+    expect(thirdDevice.callback.headers.get("location")).toContain("/login?error=device_limit_reached");
+    expect(thirdDevice.sessionToken).toBeNull();
+    expect(db.sessions.size).toBe(2);
+
+    const allowedSession = await app.fetch(new Request("https://control.example/api/auth/me", {
+      headers: { Cookie: "__Host-examshield_session=" + sameDeviceRelogin.sessionToken },
+    }), env);
+    expect(allowedSession.status).toBe(200);
+    const secondAllowedSession = await app.fetch(new Request("https://control.example/api/auth/me", {
+      headers: { Cookie: "__Host-examshield_session=" + secondDevice.sessionToken },
+    }), env);
+    expect(secondAllowedSession.status).toBe(200);
+
+    const replacedSession = await app.fetch(new Request("https://control.example/api/auth/me", {
+      headers: { Cookie: "__Host-examshield_session=" + firstDevice.sessionToken },
+    }), env);
+    expect(replacedSession.status).toBe(401);
+  });
+
   it("rejects logout requests from an untrusted origin", async () => {
     const env = makeEnv();
     const response = await app.fetch(
