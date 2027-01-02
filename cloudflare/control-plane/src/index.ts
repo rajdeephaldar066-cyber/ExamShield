@@ -9,6 +9,8 @@ interface Env {
   CLOUDFLARE_OAUTH_REDIRECT_URI: string;
   CLOUDFLARE_OAUTH_SCOPES: string;
   CLOUDFLARE_TOKEN_ENCRYPTION_KEY: string;
+  GATEWAY_ISSUER: string;
+  GATEWAY_PRIVATE_KEY: string;
 }
 
 interface GoogleDiscovery {
@@ -492,6 +494,152 @@ async function tenantRole(tenantId: string, userId: string, env: Env): Promise<s
 
 
 
+type GatewayRole = "owner" | "institution_admin" | "teacher";
+
+function tenantRouteKind(method: string, path: string): "teacher" | "student" | null {
+  if (method === "POST" && path === "/api/v1/exam/create") return "teacher";
+  if (method === "GET" && path === "/api/v1/exams") return "teacher";
+  if (method === "GET" && /^\/api\/v1\/exam\/[A-Za-z0-9_-]{1,128}\/results$/.test(path)) return "teacher";
+  if (method === "POST" && /^\/api\/v1\/exam\/[A-Za-z0-9_-]{1,128}\/end$/.test(path)) return "teacher";
+  if (method === "GET" && /^\/api\/v1\/exam\/[A-Za-z0-9_-]{1,128}$/.test(path)) return "student";
+  if (method === "POST" && /^\/api\/v1\/exam\/[A-Za-z0-9_-]{1,128}\/start$/.test(path)) return "student";
+  if (method === "POST" && /^\/api\/v1\/exam\/[A-Za-z0-9_-]{1,128}\/attempt\/[A-Za-z0-9_-]{16,128}\/(heartbeat|submit)$/.test(path)) return "student";
+  return null;
+}
+
+async function signTenantAssertion(
+  tenantId: string,
+  userId: string,
+  role: GatewayRole,
+  env: Env,
+): Promise<string> {
+  if (!env.GATEWAY_ISSUER || !env.GATEWAY_PRIVATE_KEY) throw new Error("Gateway signing is not configured");
+  const pkcs8 = base64UrlToBytes(env.GATEWAY_PRIVATE_KEY);
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    pkcs8,
+    { name: "Ed25519" } as AlgorithmIdentifier,
+    false,
+    ["sign"],
+  );
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64Url(encoder.encode(JSON.stringify({ alg: "EdDSA", typ: "JWT" })));
+  const claims = base64Url(encoder.encode(JSON.stringify({
+    iss: env.GATEWAY_ISSUER,
+    aud: "examshield-tenant:" + tenantId,
+    sub: userId,
+    tenant_id: tenantId,
+    role,
+    iat: now,
+    exp: now + 60,
+    jti: randomToken(24),
+  })));
+  const signingInput = header + "." + claims;
+  const signature = await crypto.subtle.sign(
+    { name: "Ed25519" } as AlgorithmIdentifier,
+    privateKey,
+    encoder.encode(signingInput),
+  );
+  return signingInput + "." + base64Url(new Uint8Array(signature));
+}
+
+async function proxyTenantRequest(
+  request: Request,
+  tenantId: string,
+  tenantPath: string,
+  env: Env,
+): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) {
+    return json({ error: "Origin not allowed." }, 403);
+  }
+  if (new URL(request.url).search || request.headers.has("Cookie") === false) {
+    // Cookies are required here: public student requests are still made from
+    // the ExamShield application browser, but the tenant never receives them.
+    if (new URL(request.url).search) return json({ error: "Query parameters are not supported on this route." }, 400);
+  }
+
+  const method = request.method.toUpperCase();
+  const routeKind = tenantRouteKind(method, tenantPath);
+  if (!routeKind) return json({ error: "Tenant API route not allowed." }, 404);
+
+  const tenantRow = await env.DB.prepare(
+    "SELECT t.status AS tenant_status, m.role AS member_role, d.worker_url, d.provisioning_step FROM tenants t LEFT JOIN tenant_memberships m ON m.tenant_id = t.tenant_id AND m.user_id = ? AND m.status = 'active' LEFT JOIN tenant_deployments d ON d.tenant_id = t.tenant_id WHERE t.tenant_id = ?",
+  ).bind(routeKind === "teacher" ? await authenticatedUserId(request, env) || "" : "", tenantId).first<{
+    tenant_status: string;
+    member_role: string | null;
+    worker_url: string | null;
+    provisioning_step: string | null;
+  }>();
+  if (!tenantRow || tenantRow.tenant_status !== "active" ||
+      tenantRow.provisioning_step !== "healthy" || !tenantRow.worker_url) {
+    return json({ error: "This workspace is not ready to accept requests." }, 503);
+  }
+
+  let assertion: string | null = null;
+  if (routeKind === "teacher") {
+    const userId = await authenticatedUserId(request, env);
+    if (!userId) return json({ error: "Authentication required." }, 401);
+    if (!tenantRow.member_role || !["owner", "institution_admin", "teacher"].includes(tenantRow.member_role)) {
+      return json({ error: "Active workspace membership required." }, 403);
+    }
+    assertion = await signTenantAssertion(tenantId, userId, tenantRow.member_role as GatewayRole, env);
+  }
+
+  let workerUrl: URL;
+  try {
+    workerUrl = new URL(tenantRow.worker_url);
+    if (
+      workerUrl.protocol !== "https:" ||
+      !workerUrl.hostname.endsWith(".workers.dev") ||
+      workerUrl.username || workerUrl.password ||
+      workerUrl.search || workerUrl.hash || workerUrl.pathname !== "/"
+    ) throw new Error("Unsafe tenant Worker URL");
+  } catch {
+    return json({ error: "Tenant Worker URL is invalid." }, 503);
+  }
+
+  const headers = new Headers({ accept: "application/json" });
+  if (assertion) headers.set("authorization", "Bearer " + assertion);
+  let body: ArrayBuffer | undefined;
+  if (method === "POST") {
+    const contentType = request.headers.get("content-type") || "";
+    if (!contentType.toLowerCase().startsWith("application/json")) {
+      return json({ error: "JSON request body required." }, 415);
+    }
+    const length = Number(request.headers.get("content-length") || "0");
+    if (length > 5 * 1024 * 1024) return json({ error: "Request body is too large." }, 413);
+    body = await request.arrayBuffer();
+    if (body.byteLength > 5 * 1024 * 1024) return json({ error: "Request body is too large." }, 413);
+    headers.set("content-type", "application/json");
+  }
+
+  const target = new URL(tenantPath, workerUrl);
+  try {
+    const upstream = await fetch(new Request(target, {
+      method,
+      headers,
+      body,
+      redirect: "manual",
+    }));
+    if (upstream.status >= 300 && upstream.status < 400) {
+      return json({ error: "Tenant Worker returned an unexpected redirect." }, 502);
+    }
+    const responseHeaders = new Headers({
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    });
+    const contentType = upstream.headers.get("content-type");
+    if (contentType) responseHeaders.set("content-type", contentType);
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: responseHeaders,
+    });
+  } catch {
+    return json({ error: "Tenant Worker is temporarily unavailable." }, 502);
+  }
+}
+
 async function ensureInstitutionAdmin(tenantId: string, userId: string, env: Env): Promise<boolean> {
   const role = await tenantRole(tenantId, userId, env);
   if (role !== "owner" && role !== "institution_admin") return false;
@@ -864,6 +1012,15 @@ export default {
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       return withCors(await logout(request, env), origin, env);
+    }
+
+    const tenantProxyMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/proxy(\/.*)$/i);
+    if (tenantProxyMatch) {
+      try {
+        return withCors(await proxyTenantRequest(request, tenantProxyMatch[1], tenantProxyMatch[2], env), origin, env);
+      } catch {
+        return json({ error: "Unable to reach the selected workspace." }, 503, corsHeaders(origin, env));
+      }
     }
 
     const tenantInvitationMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/invitations$/i);
