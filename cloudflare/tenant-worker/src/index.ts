@@ -118,8 +118,10 @@ async function authenticateTeacher(request: Request, env: Env): Promise<TeacherI
       false,
       ["verify"],
     );
-    const signingInput = encoder.encode(parts[0] + "." + parts[1]);
-    const signature = decodeBase64Url(parts[2]);
+    const signingInputBytes = encoder.encode(parts[0] + "." + parts[1]);
+    const signatureBytes = decodeBase64Url(parts[2]);
+    const signingInput = signingInputBytes.buffer as ArrayBuffer;
+    const signature = signatureBytes.buffer as ArrayBuffer;
     const valid = await crypto.subtle.verify(
       { name: "Ed25519" } as AlgorithmIdentifier,
       publicKey,
