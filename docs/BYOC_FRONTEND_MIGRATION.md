@@ -72,10 +72,12 @@ Route: /workspaces (or the authenticated root dashboard).
 
 Route: /settings/cloudflare?tenant_id=... (the OAuth callback returns here).
 
-1. An owner or institution administrator starts with POST
-   /api/cloudflare/oauth/start, JSON body { tenantId: "<workspace UUID>" }.
-2. Navigate the browser to the response Location; do not try to read this
-   redirect as JSON.
+1. An owner or institution administrator calls POST
+   /api/cloudflare/oauth/start with JSON body
+   { tenantId: "<workspace UUID>" } using controlPlaneFetch.
+2. The endpoint returns JSON containing authorizationUrl. Validate that it
+   is an HTTPS URL on dash.cloudflare.com, then navigate the whole browser
+   to that URL. Do not treat the POST response itself as an HTTP redirect.
 3. After Cloudflare authorization, the control plane returns to the settings
    route.
 4. Load available accounts using GET
