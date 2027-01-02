@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { controlPlaneApiUrl } from "@/lib/control-plane";
+import { getGoogleSignInUrl } from "@/lib/byoc-api";
 
 const LOGIN_ERRORS: Record<string, string> = {
   device_limit_reached:
@@ -25,9 +25,7 @@ export default function LoginPage() {
   }, []);
 
   const startGoogleSignIn = () => {
-    const target = new URL(controlPlaneApiUrl("/api/auth/google/start"));
-    target.searchParams.set("return_to", "/");
-    window.location.assign(target.toString());
+    window.location.assign(getGoogleSignInUrl("/"));
   };
 
   return (
