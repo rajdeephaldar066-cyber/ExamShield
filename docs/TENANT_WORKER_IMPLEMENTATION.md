@@ -57,15 +57,40 @@ The tenant D1 migration defines the attempt and student-code redemption tables. 
 - Control-plane Worker secrets: `GATEWAY_PRIVATE_KEY`, base64url-encoded Ed25519 PKCS#8 private key, and `GATEWAY_ISSUER`, the exact assertion issuer.
 - A tenant-owned D1 database bound as `DB`.
 
-No real Cloudflare account, gateway signing key, OAuth secret or production database has been configured or deployed.
+No real Cloudflare account, gateway signing key, OAuth secret or production database has been configured or deployed. The provisioning workflow is covered by mocked Cloudflare API tests only.
 
 ## Remaining implementation gates
 
 1. Add real-D1 concurrency tests for competing code redemptions, the last available student seat, heartbeat-versus-submit races and repeated submissions. Current Vitest tests use a D1-compatible mock; CI separately applies the real SQL migration with Wrangler.
 2. Add end-to-end browser tests for teacher exam publication, student admission/resume, answer synchronization, results and explicit closure.
-3. Implement the idempotent Cloudflare provisioning state machine: create/adopt the tenant D1 database, apply migrations, deploy the tenant Worker, configure TENANT_ID, CONTROL_PLANE_ISSUER and GATEWAY_PUBLIC_KEY, save the Worker URL and mark the tenant active only after health verification.
+3. Implement and validate the idempotent Cloudflare provisioning endpoint: create/reuse the tenant D1 database, apply the tenant migration once, create/verify the tagged tenant Worker, deploy a version with tenant D1 and gateway bindings, and activate the workspace only after health verification. The endpoint uses an expiring D1 lease and can be retried after a partial failure.
 4. Generate and store the gateway signing key as a control-plane secret. The tenant public key must be distributed during provisioning; no signing key is committed or sent to a browser.
 5. Wire the frontend to /api/tenants/{tenant_id}/proxy/..., persist student browser IDs locally, handle expired/ended states and display the one-time student codes securely.
 6. Run 15-student load tests on an isolated test tenant and record latency, errors, answer-sync durability and tenant resource consumption.
 
 The original teacher-hosted FastAPI implementation remains the source for exam behaviour. The separate `feature/tracker-with-limits` branch is not used because its client-side score trust and answer-key exposure are unsafe.
+
+
+## Provisioning API
+
+- `POST /api/tenants/{tenant_id}/provision` — owner/admin only; retries safely after partial failure.
+- `GET /api/tenants/{tenant_id}/provisioning` — active members can inspect the non-secret provisioning state.
+
+The provisioning Worker uses the current Cloudflare Workers resource and version
+APIs (create Worker, create version with `deploy=true`), not the legacy multipart
+script-upload endpoint. It creates the D1 database in the selected account,
+applies the versioned migration using the D1 Query API, deploys the compiled
+tenant Worker with the D1 binding and tenant gateway configuration, then calls
+`/api/health` before marking the tenant active.
+
+A tagged Worker with the deterministic tenant name is adopted only when its
+ExamShield tenant tag matches. An unrelated Worker with the same name is never
+overwritten. The tenant worker URL is persisted only after Cloudflare returns a
+valid HTTPS `workers.dev` URL. Accounts without a configured workers.dev
+subdomain receive an actionable provisioning error and must enable it in
+Cloudflare before retrying.
+
+Provisioning is not production-ready until a live disposable Cloudflare test
+account validates the OAuth scope grants, D1 API query semantics, Worker version
+deployment and workers.dev hostname behavior. CI mocks those external API
+responses and never creates real Cloudflare resources.

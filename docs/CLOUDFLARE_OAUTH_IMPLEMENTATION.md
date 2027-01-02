@@ -57,3 +57,43 @@ The OAuth callback does not create a Worker or D1 database. Provisioning is a la
 ## Development validation
 
 Unit tests mock external services. A successful CI run can validate request construction, state handling, encryption boundaries and database behavior, but cannot prove the real Cloudflare consent screen, live scope grants, token exchange or account listing until a production OAuth client is deliberately configured.
+
+
+## Tenant provisioning permissions and lifecycle
+
+After account selection, the owner/admin can request provisioning with
+`POST /api/tenants/{tenant_id}/provision`. The endpoint is idempotent and guarded
+by a D1 lease so concurrent requests cannot provision the same tenant at once.
+It creates or reuses the deterministic D1 database, applies the tenant schema
+once using a tenant-local migration ledger, creates or verifies the tagged Worker,
+uploads a version, and activates the tenant only after its health endpoint returns
+the expected tenant ID and database status.
+
+The operator must configure these control-plane secrets:
+
+- `GATEWAY_PRIVATE_KEY`: Ed25519 PKCS#8 private key used to sign gateway assertions.
+- `GATEWAY_PUBLIC_KEY`: base64url-encoded raw 32-byte public key delivered to tenant Workers.
+- Existing Cloudflare OAuth client and token-encryption secrets described above.
+
+The public key must correspond to the private key. Never store the private key in
+a tenant account or send it to a browser.
+
+The Cloudflare OAuth client needs account discovery, D1 database write/query, and
+Workers Scripts write permissions. Confirm the exact OAuth scope identifiers from
+Cloudflare's authenticated OAuth scope catalogue before registering the client;
+do not infer scope IDs from display labels. The implementation reports a safe
+permission error if the selected grant cannot perform an API operation.
+
+Cloudflare OAuth access tokens are refreshed server-side before provisioning when
+their expiry is near. A rotated refresh token is encrypted and persisted. If a
+refresh token is unavailable or revoked, the user must reconnect the account.
+
+The tenant Worker is compiled from the repository source by
+`scripts/build-tenant-worker.mjs`. The generated bundle is an ephemeral build
+artifact under `src/generated`, not a hand-maintained copy. CI, tests, local
+development and control-plane deploy commands generate it before use.
+
+Provisioning requires the organisation's Cloudflare account to have a
+`workers.dev` subdomain configured. If it does not, the account administrator
+must enable that hostname in Cloudflare before retrying. ExamShield does not
+register a domain or add a custom domain to the organisation's account.

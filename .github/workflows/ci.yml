@@ -63,6 +63,10 @@ jobs:
         working-directory: ./cloudflare/control-plane
         run: npm install --no-audit --no-fund
 
+      - name: Generate deployable tenant Worker bundle
+        working-directory: ./cloudflare/control-plane
+        run: npm run build:tenant-worker
+
       - name: Type-check control-plane Worker
         working-directory: ./cloudflare/control-plane
         run: npm run typecheck

@@ -1,3 +1,5 @@
+import { TENANT_WORKER_BUNDLE_BASE64, TENANT_WORKER_MIGRATION_SQL } from "./generated/tenant-worker-bundle";
+
 interface Env {
   DB: D1Database;
   APP_ORIGIN: string;
@@ -11,6 +13,7 @@ interface Env {
   CLOUDFLARE_TOKEN_ENCRYPTION_KEY: string;
   GATEWAY_ISSUER: string;
   GATEWAY_PRIVATE_KEY: string;
+  GATEWAY_PUBLIC_KEY: string;
 }
 
 interface GoogleDiscovery {
@@ -965,6 +968,391 @@ async function selectCloudflareAccount(request: Request, env: Env): Promise<Resp
   return json({ connected: true, account: { id: account.id, name: account.name } });
 }
 
+
+type CloudflareApiEnvelope<T> = {
+  success?: boolean;
+  result?: T;
+  errors?: Array<{ code?: number; message?: string }>;
+};
+type ProvisioningRow = {
+  tenant_id: string;
+  tenant_status: string;
+  cloudflare_account_id: string;
+  oauth_access_token_ciphertext: string;
+  oauth_refresh_token_ciphertext: string | null;
+  token_expires_at: number | null;
+  connection_status: string;
+  worker_name: string;
+  worker_url: string | null;
+  d1_database_id: string | null;
+  d1_database_name: string;
+  cloudflare_worker_id: string | null;
+  provisioning_step: string;
+  schema_version: number;
+};
+type CloudflareWorkerResource = {
+  id?: string;
+  name?: string;
+  tags?: string[];
+  subdomain?: { enabled?: boolean; url?: string };
+};
+type CloudflareD1Resource = { uuid?: string; name?: string };
+class ProvisioningError extends Error {
+  code: string;
+  constructor(code: string) { super(code); this.code = code; }
+}
+const PROVISIONING_LEASE_SECONDS = 300;
+const TENANT_SCHEMA_VERSION = 1;
+const TENANT_WORKER_COMPATIBILITY_DATE = "2026-12-31";
+
+async function cloudflareApi<T>(
+  accessToken: string,
+  path: string,
+  init: RequestInit = {},
+  allowNotFound = false,
+): Promise<T | null> {
+  const headers = new Headers(init.headers);
+  headers.set("authorization", "Bearer " + accessToken);
+  headers.set("accept", "application/json");
+  if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  const response = await fetch(CLOUDFLARE_API_ORIGIN + path, { ...init, headers });
+  if (allowNotFound && response.status === 404) return null;
+  let payload: CloudflareApiEnvelope<T>;
+  try { payload = await response.json() as CloudflareApiEnvelope<T>; }
+  catch { throw new ProvisioningError("cloudflare_invalid_response"); }
+  if (!response.ok || payload.success !== true || payload.result === undefined || payload.result === null) {
+    if (response.status === 401) throw new ProvisioningError("cloudflare_authorization_expired");
+    if (response.status === 403) throw new ProvisioningError("cloudflare_permissions_missing");
+    if (response.status === 409) throw new ProvisioningError("cloudflare_resource_conflict");
+    throw new ProvisioningError("cloudflare_api_failed");
+  }
+  return payload.result;
+}
+
+async function cloudflareJson<T>(
+  accessToken: string,
+  path: string,
+  method: "POST" | "PUT",
+  body: unknown,
+): Promise<T> {
+  const result = await cloudflareApi<T>(accessToken, path, {
+    method,
+    body: JSON.stringify(body),
+  });
+  if (!result) throw new ProvisioningError("cloudflare_empty_response");
+  return result;
+}
+
+async function refreshCloudflareToken(row: ProvisioningRow, env: Env): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  let accessToken = await decryptSecret(row.oauth_access_token_ciphertext, env);
+  if (!row.token_expires_at || row.token_expires_at > now + 120) return accessToken;
+  if (!row.oauth_refresh_token_ciphertext) throw new ProvisioningError("cloudflare_reauthorization_required");
+
+  const refreshToken = await decryptSecret(row.oauth_refresh_token_ciphertext, env);
+  const response = await fetch(CLOUDFLARE_TOKEN_ENDPOINT, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: env.CLOUDFLARE_OAUTH_CLIENT_ID,
+      client_secret: env.CLOUDFLARE_OAUTH_CLIENT_SECRET,
+    }),
+  });
+  if (!response.ok) throw new ProvisioningError("cloudflare_reauthorization_required");
+  const token = await response.json() as CloudflareTokenResponse;
+  if (!token.access_token || token.token_type?.toLowerCase() !== "bearer") {
+    throw new ProvisioningError("cloudflare_invalid_refresh_response");
+  }
+  accessToken = token.access_token;
+  await env.DB.prepare(
+    "UPDATE cloudflare_connections SET oauth_access_token_ciphertext = ?, oauth_refresh_token_ciphertext = ?, token_expires_at = ?, connection_status = 'authorized', updated_at = ? WHERE tenant_id = ?",
+  ).bind(
+    await encryptSecret(accessToken, env),
+    token.refresh_token ? await encryptSecret(token.refresh_token, env) : row.oauth_refresh_token_ciphertext,
+    token.expires_in ? now + token.expires_in : null,
+    now,
+    row.tenant_id,
+  ).run();
+  return accessToken;
+}
+
+async function cloudflareD1Query<T>(
+  accessToken: string,
+  accountId: string,
+  databaseId: string,
+  sql: string,
+): Promise<T[]> {
+  const result = await cloudflareJson<Array<{ results?: T[] }>>(
+    accessToken,
+    "/accounts/" + accountId + "/d1/database/" + databaseId + "/query",
+    "POST",
+    { sql },
+  );
+  if (!Array.isArray(result)) throw new ProvisioningError("cloudflare_d1_invalid_response");
+  return result.flatMap((item) => Array.isArray(item?.results) ? item.results : []);
+}
+
+async function ensureTenantDatabase(accessToken: string, accountId: string, name: string): Promise<string> {
+  const listPath = "/accounts/" + accountId + "/d1/database?name=" + encodeURIComponent(name) + "&per_page=100";
+  const list = await cloudflareApi<CloudflareD1Resource[]>(accessToken, listPath);
+  if (!Array.isArray(list)) throw new ProvisioningError("cloudflare_d1_list_failed");
+  let database = list.find((item) => item.name === name);
+  if (!database) {
+    try {
+      database = await cloudflareJson<CloudflareD1Resource>(
+        accessToken, "/accounts/" + accountId + "/d1/database", "POST", { name },
+      );
+    } catch (error) {
+      if (!(error instanceof ProvisioningError) || error.code !== "cloudflare_resource_conflict") throw error;
+      const refreshed = await cloudflareApi<CloudflareD1Resource[]>(accessToken, listPath);
+      database = Array.isArray(refreshed) ? refreshed.find((item) => item.name === name) : undefined;
+    }
+  }
+  if (!database?.uuid) throw new ProvisioningError("cloudflare_d1_create_failed");
+  return database.uuid;
+}
+
+async function applyTenantMigration(accessToken: string, accountId: string, databaseId: string): Promise<void> {
+  const ledger = "CREATE TABLE IF NOT EXISTS examshield_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)";
+  await cloudflareD1Query(accessToken, accountId, databaseId, ledger);
+  const applied = await cloudflareD1Query<{ version: number }>(
+    accessToken, accountId, databaseId,
+    "SELECT version FROM examshield_schema_migrations WHERE version = " + TENANT_SCHEMA_VERSION,
+  );
+  if (applied.some((row) => Number(row.version) === TENANT_SCHEMA_VERSION)) return;
+  await cloudflareD1Query(
+    accessToken, accountId, databaseId,
+    TENANT_WORKER_MIGRATION_SQL + "\nINSERT OR IGNORE INTO examshield_schema_migrations (version, applied_at) VALUES (" +
+      TENANT_SCHEMA_VERSION + ", CURRENT_TIMESTAMP)",
+  );
+}
+
+async function ensureTenantWorker(
+  accessToken: string,
+  accountId: string,
+  row: ProvisioningRow,
+  env: Env,
+): Promise<{ workerId: string; workerUrl: string }> {
+  const tenantTag = "examshield-tenant-" + row.tenant_id.replaceAll("-", "");
+  let worker: CloudflareWorkerResource | null = null;
+  if (row.cloudflare_worker_id) {
+    worker = await cloudflareApi<CloudflareWorkerResource>(
+      accessToken, "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(row.cloudflare_worker_id),
+      {}, true,
+    );
+  }
+  if (!worker) {
+    worker = await cloudflareApi<CloudflareWorkerResource>(
+      accessToken, "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(row.worker_name),
+      {}, true,
+    );
+  }
+  if (worker) {
+    if (worker.name !== row.worker_name || !Array.isArray(worker.tags) || !worker.tags.includes(tenantTag)) {
+      throw new ProvisioningError("cloudflare_worker_name_conflict");
+    }
+  } else {
+    worker = await cloudflareJson<CloudflareWorkerResource>(
+      accessToken, "/accounts/" + accountId + "/workers/workers", "POST",
+      {
+        name: row.worker_name,
+        logpush: false,
+        observability: { enabled: true },
+        subdomain: { enabled: true, previews_enabled: false },
+        tags: ["examshield", tenantTag],
+        tail_consumers: [],
+      },
+    );
+  }
+  if (!worker.id) throw new ProvisioningError("cloudflare_worker_create_failed");
+
+  let workerUrl = worker.subdomain?.url || "";
+  if (!workerUrl) {
+    const refreshed = await cloudflareApi<CloudflareWorkerResource>(
+      accessToken, "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(worker.id),
+    );
+    workerUrl = refreshed?.subdomain?.url || "";
+  }
+  if (!workerUrl) throw new ProvisioningError("cloudflare_workers_dev_subdomain_required");
+  let parsedWorkerUrl: URL;
+  try { parsedWorkerUrl = new URL(workerUrl); }
+  catch { throw new ProvisioningError("cloudflare_worker_url_invalid"); }
+  if (parsedWorkerUrl.protocol !== "https:" || !parsedWorkerUrl.hostname.endsWith(".workers.dev") ||
+      parsedWorkerUrl.pathname !== "/" || parsedWorkerUrl.search || parsedWorkerUrl.hash) {
+    throw new ProvisioningError("cloudflare_worker_url_invalid");
+  }
+
+  await env.DB.prepare(
+    "UPDATE tenant_deployments SET cloudflare_worker_id = ?, worker_url = ?, provisioning_step = 'deploying_worker', provisioning_lease_expires_at = ?, updated_at = ? WHERE tenant_id = ?",
+  ).bind(worker.id, parsedWorkerUrl.origin, Math.floor(Date.now() / 1000) + PROVISIONING_LEASE_SECONDS,
+    Math.floor(Date.now() / 1000), row.tenant_id).run();
+
+  if (!env.GATEWAY_ISSUER || !env.GATEWAY_PUBLIC_KEY) {
+    throw new ProvisioningError("gateway_key_configuration_missing");
+  }
+  if (base64UrlToBytes(env.GATEWAY_PUBLIC_KEY).byteLength !== 32) {
+    throw new ProvisioningError("gateway_public_key_invalid");
+  }
+
+  await cloudflareJson(
+    accessToken,
+    "/accounts/" + accountId + "/workers/workers/" + encodeURIComponent(worker.id) + "/versions?deploy=true",
+    "POST",
+    {
+      main_module: "index.js",
+      compatibility_date: TENANT_WORKER_COMPATIBILITY_DATE,
+      annotations: {
+        "workers/message": "ExamShield tenant runtime deployment",
+        "workers/tag": "examshield-tenant-v" + TENANT_SCHEMA_VERSION,
+      },
+      bindings: [
+        { type: "d1", name: "DB", database_id: row.d1_database_id },
+        { type: "plain_text", name: "TENANT_ID", text: row.tenant_id },
+        { type: "plain_text", name: "CONTROL_PLANE_ISSUER", text: env.GATEWAY_ISSUER },
+        { type: "plain_text", name: "GATEWAY_PUBLIC_KEY", text: env.GATEWAY_PUBLIC_KEY },
+      ],
+      modules: [{
+        name: "index.js",
+        content_type: "application/javascript+module",
+        content_base64: TENANT_WORKER_BUNDLE_BASE64,
+      }],
+    },
+  );
+  return { workerId: worker.id, workerUrl: parsedWorkerUrl.origin };
+}
+
+async function updateProvisioningStep(tenantId: string, leaseId: string, step: string, env: Env): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    "UPDATE tenant_deployments SET provisioning_step = ?, provisioning_lease_expires_at = ?, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
+  ).bind(step, now + PROVISIONING_LEASE_SECONDS, now, tenantId, leaseId).run();
+}
+
+async function provisionTenant(request: Request, tenantId: string, env: Env): Promise<Response> {
+  if (request.headers.get("Origin") !== env.APP_ORIGIN) return json({ error: "Origin not allowed." }, 403);
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  const role = await tenantRole(tenantId, userId, env);
+  if (role !== "owner" && role !== "institution_admin") {
+    return json({ error: "Workspace administrator access required." }, 403);
+  }
+  if (!env.GATEWAY_ISSUER || !env.GATEWAY_PUBLIC_KEY || !env.CLOUDFLARE_TOKEN_ENCRYPTION_KEY) {
+    return json({ error: "Provisioning is not configured on this deployment." }, 503);
+  }
+
+  const initial = await env.DB.prepare(
+    "SELECT t.tenant_id, t.status AS tenant_status, c.cloudflare_account_id, c.oauth_access_token_ciphertext, c.oauth_refresh_token_ciphertext, c.token_expires_at, c.connection_status, d.worker_name, d.worker_url, d.d1_database_id, d.d1_database_name, d.cloudflare_worker_id, d.provisioning_step, d.schema_version FROM tenants t JOIN tenant_deployments d ON d.tenant_id = t.tenant_id LEFT JOIN cloudflare_connections c ON c.tenant_id = t.tenant_id WHERE t.tenant_id = ?",
+  ).bind(tenantId).first<ProvisioningRow>();
+  if (!initial) return json({ error: "Workspace or Cloudflare account connection not found." }, 404);
+  if (initial.tenant_status === "active" && initial.provisioning_step === "healthy" && initial.worker_url) {
+    return json({ status: "healthy", workerUrl: initial.worker_url, schemaVersion: initial.schema_version });
+  }
+  if (initial.connection_status !== "authorized" || !initial.cloudflare_account_id ||
+      !initial.oauth_access_token_ciphertext || !initial.worker_name || !initial.d1_database_name) {
+    return json({ error: "Connect an authorised Cloudflare account before provisioning." }, 409);
+  }
+  if (!/^[0-9a-f]{32}$/i.test(initial.cloudflare_account_id) ||
+      !/^[a-z0-9][a-z0-9_-]{1,62}$/.test(initial.worker_name) ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$/.test(initial.d1_database_name)) {
+    return json({ error: "Workspace provisioning metadata is invalid." }, 409);
+  }
+
+  const leaseId = randomToken(24);
+  const now = Math.floor(Date.now() / 1000);
+  const lease = await env.DB.prepare(
+    "UPDATE tenant_deployments SET provisioning_lease_id = ?, provisioning_lease_expires_at = ?, provisioning_attempts = provisioning_attempts + 1, updated_at = ? WHERE tenant_id = ? AND (provisioning_lease_expires_at IS NULL OR provisioning_lease_expires_at <= ?) RETURNING provisioning_lease_id",
+  ).bind(leaseId, now + PROVISIONING_LEASE_SECONDS, now, tenantId, now)
+    .first<{ provisioning_lease_id: string }>();
+  if (!lease?.provisioning_lease_id) {
+    return json({ error: "Provisioning is already running. Retry after the current attempt finishes." }, 409);
+  }
+
+  try {
+    await env.DB.prepare("UPDATE tenants SET status = 'provisioning', updated_at = ? WHERE tenant_id = ?")
+      .bind(now, tenantId).run();
+    const accessToken = await refreshCloudflareToken(initial, env);
+
+    await updateProvisioningStep(tenantId, leaseId, "creating_database", env);
+    let databaseId = initial.d1_database_id || "";
+    if (!databaseId) {
+      databaseId = await ensureTenantDatabase(accessToken, initial.cloudflare_account_id, initial.d1_database_name);
+      await env.DB.prepare(
+        "UPDATE tenant_deployments SET d1_database_id = ?, updated_at = ? WHERE tenant_id = ?",
+      ).bind(databaseId, Math.floor(Date.now() / 1000), tenantId).run();
+    }
+
+    await updateProvisioningStep(tenantId, leaseId, "applying_migrations", env);
+    await applyTenantMigration(accessToken, initial.cloudflare_account_id, databaseId);
+
+    const workerRow: ProvisioningRow = { ...initial, d1_database_id: databaseId };
+    await updateProvisioningStep(tenantId, leaseId, "deploying_worker", env);
+    const deployed = await ensureTenantWorker(accessToken, initial.cloudflare_account_id, workerRow, env);
+
+    await updateProvisioningStep(tenantId, leaseId, "health_check", env);
+    const healthResponse = await fetch(deployed.workerUrl + "/api/health", {
+      headers: { accept: "application/json" },
+    });
+    if (!healthResponse.ok) throw new ProvisioningError("tenant_worker_health_check_failed");
+    const health = await healthResponse.json() as { status?: string; tenantId?: string; database?: string };
+    if (health.status !== "ok" || health.tenantId !== tenantId || health.database !== "reachable") {
+      throw new ProvisioningError("tenant_worker_health_check_failed");
+    }
+
+    const completedAt = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE tenant_deployments SET cloudflare_worker_id = ?, worker_url = ?, schema_version = ?, provisioning_step = 'healthy', last_error_code = NULL, last_health_check_at = ?, provisioning_lease_id = NULL, provisioning_lease_expires_at = NULL, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
+      ).bind(deployed.workerId, deployed.workerUrl, TENANT_SCHEMA_VERSION, completedAt, completedAt, tenantId, leaseId),
+      env.DB.prepare("UPDATE tenants SET status = 'active', updated_at = ? WHERE tenant_id = ?")
+        .bind(completedAt, tenantId),
+      env.DB.prepare(
+        "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'tenant.provisioned', ?, ?)",
+      ).bind(crypto.randomUUID(), tenantId, userId,
+        JSON.stringify({ cloudflare_account_id: initial.cloudflare_account_id, schema_version: TENANT_SCHEMA_VERSION }),
+        completedAt),
+    ]);
+    return json({ status: "healthy", workerUrl: deployed.workerUrl, schemaVersion: TENANT_SCHEMA_VERSION });
+  } catch (error) {
+    const code = error instanceof ProvisioningError ? error.code : "provisioning_unexpected_error";
+    const failedAt = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE tenant_deployments SET provisioning_step = 'failed', last_error_code = ?, provisioning_lease_id = NULL, provisioning_lease_expires_at = NULL, updated_at = ? WHERE tenant_id = ? AND provisioning_lease_id = ?",
+      ).bind(code, failedAt, tenantId, leaseId),
+      env.DB.prepare("UPDATE tenants SET status = 'provisioning_failed', updated_at = ? WHERE tenant_id = ?")
+        .bind(failedAt, tenantId),
+      env.DB.prepare(
+        "INSERT INTO audit_events (event_id, tenant_id, actor_user_id, event_type, safe_metadata_json, created_at) VALUES (?, ?, ?, 'tenant.provisioning_failed', ?, ?)",
+      ).bind(crypto.randomUUID(), tenantId, userId, JSON.stringify({ error_code: code }), failedAt),
+    ]);
+    return json({
+      error: "Tenant provisioning did not complete.",
+      code,
+      retryable: !["cloudflare_permissions_missing", "gateway_key_configuration_missing",
+        "gateway_public_key_invalid", "cloudflare_worker_name_conflict",
+        "cloudflare_workers_dev_subdomain_required"].includes(code),
+    }, 502);
+  }
+}
+
+async function getTenantProvisioningStatus(request: Request, tenantId: string, env: Env): Promise<Response> {
+  const userId = await authenticatedUserId(request, env);
+  if (!userId) return json({ error: "Authentication required." }, 401);
+  const role = await tenantRole(tenantId, userId, env);
+  if (!role) return json({ error: "Active workspace membership required." }, 403);
+  const row = await env.DB.prepare(
+    "SELECT t.status AS tenant_status, d.provisioning_step, d.worker_url, d.schema_version, d.last_error_code, d.last_health_check_at FROM tenants t JOIN tenant_deployments d ON d.tenant_id = t.tenant_id WHERE t.tenant_id = ?",
+  ).bind(tenantId).first<{
+    tenant_status: string; provisioning_step: string; worker_url: string | null;
+    schema_version: number; last_error_code: string | null; last_health_check_at: number | null;
+  }>();
+  if (!row) return json({ error: "Workspace not found." }, 404);
+  return json({ provisioning: row });
+}
+
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -1010,6 +1398,17 @@ export default {
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       return withCors(await logout(request, env), origin, env);
+    }
+
+    const provisionMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/provision$/i);
+    if (provisionMatch && request.method === "POST") {
+      try { return withCors(await provisionTenant(request, provisionMatch[1], env), origin, env); }
+      catch { return json({ error: "Unable to provision this workspace." }, 503, corsHeaders(origin, env)); }
+    }
+    const provisioningStatusMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/provisioning$/i);
+    if (provisioningStatusMatch && request.method === "GET") {
+      try { return withCors(await getTenantProvisioningStatus(request, provisioningStatusMatch[1], env), origin, env); }
+      catch { return json({ error: "Unable to load provisioning status." }, 503, corsHeaders(origin, env)); }
     }
 
     const tenantProxyMatch = url.pathname.match(/^\/api\/tenants\/([0-9a-f-]{36})\/proxy(\/.*)$/i);
