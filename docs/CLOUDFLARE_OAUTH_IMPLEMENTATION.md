@@ -93,6 +93,11 @@ The tenant Worker is compiled from the repository source by
 artifact under `src/generated`, not a hand-maintained copy. CI, tests, local
 development and control-plane deploy commands generate it before use.
 
+Before any resources are created, the control plane imports the configured
+Ed25519 private and public keys and signs/verifies a random challenge to ensure
+they are a matching pair. This prevents deploying a tenant Worker with a public
+key that cannot verify the assertions minted by the control plane.
+
 Provisioning requires the organisation's Cloudflare account to have a
 `workers.dev` subdomain configured. If it does not, the account administrator
 must enable that hostname in Cloudflare before retrying. ExamShield does not
