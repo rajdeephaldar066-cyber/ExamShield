@@ -513,6 +513,64 @@ describe("ExamShield tenant Worker", () => {
     expect(db.attempts.get(attemptId)?.score).toBe(1);
   });
 
+  it("ends only an authorized exam and finalizes active attempts from server-saved answers", async () => {
+    const pair = await crypto.subtle.generateKey(
+      { name: "Ed25519" } as AlgorithmIdentifier, true, ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const publicBytes = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+    const examId = "exam_close";
+    const issuer = "https://control.examshield.test";
+    const db = makeDatabase();
+    db.exams.set(examId, {
+      exam_id: examId, title: "Closure test", time_limit_minutes: 30,
+      max_students: 2, status: "open", created_by_user_id: "teacher-user-1", created_at: 100,
+    });
+    db.questions.push({
+      exam_id: examId, question_id: 1, text: "Capital of France?",
+      type: "text", options_json: null, correct_answer: "Paris",
+    });
+    db.attempts.set("attempt_close_0000000000000001", {
+      attempt_id: "attempt_close_0000000000000001",
+      exam_id: examId,
+      student_name: "Student Three",
+      client_id_hash: "hashed-browser-client",
+      status: "active",
+      started_at: 100,
+      expires_at: Math.floor(Date.now() / 1000) + 1200,
+      last_seen_at: Math.floor(Date.now() / 1000),
+      answers_json: JSON.stringify({ "1": "Paris" }),
+      questions_attempted: 1,
+      violations: 3,
+      score: null,
+      total_gradable: null,
+      correct_answers: null,
+      wrong_answers: null,
+      percentage: null,
+      auto_submitted: 0,
+      submitted_at: null,
+      student_code_hash: "hashed-student-code",
+    });
+    const env = {
+      DB: db, TENANT_ID: "tenant-1", CONTROL_PLANE_ISSUER: issuer,
+      GATEWAY_PUBLIC_KEY: base64Url(publicBytes),
+    };
+    const token = await makeGatewayToken(pair.privateKey, "tenant-1", issuer);
+    const response = await app.fetch(new Request(
+      "https://tenant.example/api/v1/exam/" + examId + "/end",
+      { method: "POST", headers: { Authorization: "Bearer " + token } },
+    ), env);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ended: true, examId });
+    expect(db.exams.get(examId)?.status).toBe("ended");
+    expect(db.attempts.get("attempt_close_0000000000000001")).toMatchObject({
+      status: "submitted",
+      score: 1,
+      total_gradable: 1,
+      percentage: 100,
+      auto_submitted: 1,
+    });
+  });
+
   it("never includes the answer key in the public student exam response", async () => {
     const db = makeDatabase();
     db.exams.set("exam_public", {
