@@ -374,10 +374,10 @@ async function completeGoogleLogin(request: Request, env: Env): Promise<Response
     const expiresAt = timestamp + SESSION_TTL_SECONDS;
     const deviceHash = await sha256(deviceId);
     const session = await env.DB.prepare(
-      "INSERT INTO app_sessions (session_hash, user_id, created_at, expires_at, last_seen_at, device_hash) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM app_sessions WHERE user_id = ? AND expires_at > ? AND (device_hash IS NULL OR device_hash != ?)) < 2 ON CONFLICT(user_id, device_hash) DO UPDATE SET session_hash = excluded.session_hash, created_at = excluded.created_at, expires_at = excluded.expires_at, last_seen_at = excluded.last_seen_at RETURNING session_hash",
+      "INSERT INTO app_sessions (session_hash, user_id, created_at, expires_at, last_seen_at, device_hash) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM app_sessions WHERE user_id = ? AND expires_at > ? AND device_hash != ?) < ? ON CONFLICT(user_id, device_hash) DO UPDATE SET session_hash = excluded.session_hash, created_at = excluded.created_at, expires_at = excluded.expires_at, last_seen_at = excluded.last_seen_at RETURNING session_hash",
     ).bind(
       sessionHash, user.user_id, timestamp, expiresAt, timestamp, deviceHash,
-      user.user_id, timestamp, deviceHash,
+      user.user_id, timestamp, deviceHash, MAX_ACTIVE_DEVICES_PER_USER,
     ).first<{ session_hash: string }>();
 
     if (!session) return redirect(deviceLimitUrl, [clearState]);
